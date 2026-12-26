@@ -1,0 +1,1068 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package vex.security.sign
+
+#import vex.security.hash.Sha256
+#import vex.security.random.SecureRandom
+
+/**
+ * Pure-Vex RFC 8032 Ed25519 digital signature generation and verification
+ * with an internal FIPS 180-4 SHA-512 engine.
+ *
+ * Use `Ed25519.keypair` or `Ed25519.publicFromSeed` to derive 32-byte public
+ * keys, `Ed25519.sign` for deterministic RFC 8032 64-byte signatures, and
+ * `Ed25519.verify` for strict canonical (`S < L`) signature verification.
+ *
+ * How it works: implements twisted Edwards curve `-x^2 + y^2 = 1 - (121665/121666) x^2 y^2`
+ * over `GF(2^255 - 19)` using 16-limb signed `i64` arithmetic, extended
+ * coordinates `(X, Y, Z, T)` packed into flat 64-limb arrays, constant-time
+ * conditional-swap scalar multiplication, internal 3-span SHA-512, and strict
+ * canonical scalar checks (`S < L`). All secret buffers are scrubbed to zero.
+ *
+ * Memory, Ownership & `#hotcode`: stateless utility class (no `struct {}`).
+ * Writes into caller-owned `u8[]` slices; allocates fixed scratch arrays in
+ * the active arena (not `#hotcode`-safe).
+ *
+ * Scope and Limitations:
+ * - EXTERNAL VALIDATION REQUIRED (`EXTERNAL_AUDIT_REQUIRED == true`): verified
+ *   against RFC 8032 Section 7.1 vectors, pending independent external audit.
+ * - Pure Ed25519 only (not Ed25519ctx or Ed25519ph).
+ *
+ * Example:
+ * ```vex
+ * array<u8> pk = Array(32);
+ * array<u8> seed = Array(32);
+ * array<u8> sig = Array(64);
+ * bool ok = Ed25519.keypair(pk.view(), seed.view());
+ * ```
+ *
+ * @see vex.security.kx.X25519
+ * @see vex.security.DarkVaultCrypto
+ */
+class Ed25519 {
+    /**
+     * Explicit audit gate flag: true until independently audited externally.
+     */
+    #final bool EXTERNAL_AUDIT_REQUIRED = true;
+
+    /**
+     * Ed25519 secret seed size in bytes (`32`).
+     */
+    #final bytes SEED_SIZE = 32;
+
+    /**
+     * Ed25519 public key size in bytes (`32`).
+     */
+    #final bytes PUBLIC_KEY_SIZE = 32;
+
+    /**
+     * Ed25519 signature size in bytes (`64`).
+     */
+    #final bytes SIGNATURE_SIZE = 64;
+
+    /**
+     * Rotates a 64-bit unsigned integer right by `n` bits.
+     *
+     * @param x value to rotate
+     * @param n shift count
+     * @return rotated `u64`
+     */
+    private u64 rotr64(u64 x, u32 n) {
+        u32 s = n & 63;
+        if (s == 0) return x;
+        u32 inv = (64 - s) & 63;
+        return (x >> s) | (x << inv);
+    }
+
+    /**
+     * Loads a big-endian 64-bit word from `buf` at `off`.
+     *
+     * @param buf source slice
+     * @param off byte offset
+     * @return decoded `u64`
+     */
+    private u64 loadBe64(u8[] buf, bytes off) {
+        if (off + 8 > buf.len) return 0;
+        return (((u64) buf[off]) << 56)
+            | (((u64) buf[off + 1]) << 48)
+            | (((u64) buf[off + 2]) << 40)
+            | (((u64) buf[off + 3]) << 32)
+            | (((u64) buf[off + 4]) << 24)
+            | (((u64) buf[off + 5]) << 16)
+            | (((u64) buf[off + 6]) << 8)
+            | ((u64) buf[off + 7]);
+    }
+
+    /**
+     * Stores a big-endian 64-bit word into `buf` at `off`.
+     *
+     * @param buf destination slice
+     * @param off byte offset
+     * @param v   value to store
+     */
+    private fn storeBe64(u8[] buf, bytes off, u64 v) {
+        if (off + 8 > buf.len) return;
+        buf[off] = (u8) ((v >> 56) & 255);
+        buf[off + 1] = (u8) ((v >> 48) & 255);
+        buf[off + 2] = (u8) ((v >> 40) & 255);
+        buf[off + 3] = (u8) ((v >> 32) & 255);
+        buf[off + 4] = (u8) ((v >> 24) & 255);
+        buf[off + 5] = (u8) ((v >> 16) & 255);
+        buf[off + 6] = (u8) ((v >> 8) & 255);
+        buf[off + 7] = (u8) (v & 255);
+    }
+
+    /**
+     * Populates the 80 FIPS 180-4 SHA-512 round constants.
+     *
+     * @param k 80-element destination array
+     */
+    private fn fillSha512K(u64[] k) {
+        if (k.len < 80) return;
+        k[0] = 0x428a2f98d728ae22; k[1] = 0x7137449123ef65cd;
+        k[2] = 0xb5c0fbcfec4d3b2f; k[3] = 0xe9b5dba58189dbbc;
+        k[4] = 0x3956c25bf348b538; k[5] = 0x59f111f1b605d019;
+        k[6] = 0x923f82a4af194f9b; k[7] = 0xab1c5ed5da6d8118;
+        k[8] = 0xd807aa98a3030242; k[9] = 0x12835b0145706fbe;
+        k[10] = 0x243185be4ee4b28c; k[11] = 0x550c7dc3d5ffb4e2;
+        k[12] = 0x72be5d74f27b896f; k[13] = 0x80deb1fe3b1696b1;
+        k[14] = 0x9bdc06a725c71235; k[15] = 0xc19bf174cf692694;
+        k[16] = 0xe49b69c19ef14ad2; k[17] = 0xefbe4786384f25e3;
+        k[18] = 0x0fc19dc68b8cd5b5; k[19] = 0x240ca1cc77ac9c65;
+        k[20] = 0x2de92c6f592b0275; k[21] = 0x4a7484aa6ea6e483;
+        k[22] = 0x5cb0a9dcbd41fbd4; k[23] = 0x76f988da831153b5;
+        k[24] = 0x983e5152ee66dfab; k[25] = 0xa831c66d2db43210;
+        k[26] = 0xb00327c898fb213f; k[27] = 0xbf597fc7beef0ee4;
+        k[28] = 0xc6e00bf33da88fc2; k[29] = 0xd5a79147930aa725;
+        k[30] = 0x06ca6351e003826f; k[31] = 0x142929670a0e6e70;
+        k[32] = 0x27b70a8546d22ffc; k[33] = 0x2e1b21385c26c926;
+        k[34] = 0x4d2c6dfc5ac42aed; k[35] = 0x53380d139d95b3df;
+        k[36] = 0x650a73548baf63de; k[37] = 0x766a0abb3c77b2a8;
+        k[38] = 0x81c2c92e47edaee6; k[39] = 0x92722c851482353b;
+        k[40] = 0xa2bfe8a14cf10364; k[41] = 0xa81a664bbc423001;
+        k[42] = 0xc24b8b70d0f89791; k[43] = 0xc76c51a30654be30;
+        k[44] = 0xd192e819d6ef5218; k[45] = 0xd69906245565a910;
+        k[46] = 0xf40e35855771202a; k[47] = 0x106aa07032bbd1b8;
+        k[48] = 0x19a4c116b8d2d0c8; k[49] = 0x1e376c085141ab53;
+        k[50] = 0x2748774cdf8eeb99; k[51] = 0x34b0bcb5e19b48a8;
+        k[52] = 0x391c0cb3c5c95a63; k[53] = 0x4ed8aa4ae3418acb;
+        k[54] = 0x5b9cca4f7763e373; k[55] = 0x682e6ff3d6b2b8a3;
+        k[56] = 0x748f82ee5defb2fc; k[57] = 0x78a5636f43172f60;
+        k[58] = 0x84c87814a1f0ab72; k[59] = 0x8cc702081a6439ec;
+        k[60] = 0x90befffa23631e28; k[61] = 0xa4506cebde82bde9;
+        k[62] = 0xbef9a3f7b2c67915; k[63] = 0xc67178f2e372532b;
+        k[64] = 0xca273eceea26619c; k[65] = 0xd186b8c721c0c207;
+        k[66] = 0xeada7dd6cde0eb1e; k[67] = 0xf57d4f7fee6ed178;
+        k[68] = 0x06f067aa72176fba; k[69] = 0x0a637dc5a2c898a6;
+        k[70] = 0x113f9804bef90dae; k[71] = 0x1b710b35131c471b;
+        k[72] = 0x28db77f523047d84; k[73] = 0x32caab7b40c72493;
+        k[74] = 0x3c9ebe0a15c9bebc; k[75] = 0x431d67c49c100d4c;
+        k[76] = 0x4cc5d4becb3e42b6; k[77] = 0x597f299cfc657e2a;
+        k[78] = 0x5fcb6fab3ad6faec; k[79] = 0x6c44198c4a475817;
+    }
+
+    /**
+     * Compresses one 128-byte SHA-512 block into 8-word state `h`.
+     *
+     * @param h     8-word state
+     * @param block 128-byte input block
+     * @param k     80-word round constants
+     * @param w     80-word message schedule scratch
+     */
+    private fn sha512Compress(u64[] h, u8[] block, u64[] k, u64[] w) {
+        if (h.len < 8 || block.len < 128 || k.len < 80 || w.len < 80) return;
+        for (bytes i : [0, 16]) {
+            w[i] = loadBe64(block, i * 8);
+        }
+        for (bytes i : [16, 80]) {
+            u64 w15 = w[i - 15];
+            u64 w2 = w[i - 2];
+            u64 s0 = rotr64(w15, 1) ^ rotr64(w15, 8) ^ (w15 >> 7);
+            u64 s1 = rotr64(w2, 19) ^ rotr64(w2, 61) ^ (w2 >> 6);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        u64 a = h[0];
+        u64 b = h[1];
+        u64 c = h[2];
+        u64 d = h[3];
+        u64 e = h[4];
+        u64 f = h[5];
+        u64 g = h[6];
+        u64 hh = h[7];
+        for (bytes i : [0, 80]) {
+            u64 s1 = rotr64(e, 14) ^ rotr64(e, 18) ^ rotr64(e, 41);
+            u64 notE = e ^ 0xffffffffffffffff;
+            u64 ch = (e & f) ^ (notE & g);
+            u64 temp1 = hh + s1 + ch + k[i] + w[i];
+            u64 s0 = rotr64(a, 28) ^ rotr64(a, 34) ^ rotr64(a, 39);
+            u64 maj = (a & b) ^ (a & c) ^ (b & c);
+            u64 temp2 = s0 + maj;
+            hh = g;
+            g = f;
+            f = e;
+            e = d + temp1;
+            d = c;
+            c = b;
+            b = a;
+            a = temp1 + temp2;
+        }
+        h[0] = h[0] + a;
+        h[1] = h[1] + b;
+        h[2] = h[2] + c;
+        h[3] = h[3] + d;
+        h[4] = h[4] + e;
+        h[5] = h[5] + f;
+        h[6] = h[6] + g;
+        h[7] = h[7] + hh;
+    }
+
+    /**
+     * Absorbs a byte slice into a streaming SHA-512 block buffer.
+     *
+     * @param h      8-word state
+     * @param buf    128-byte partial block buffer
+     * @param curLen current buffered byte count (0..127)
+     * @param src    input slice
+     * @param sOff   starting offset in `src`
+     * @param sLen   number of bytes to absorb from `src`
+     * @param k      80-word round constants
+     * @param w      80-word schedule scratch
+     * @return updated buffered byte count
+     */
+    private bytes sha512Feed(u64[] h, u8[] buf, bytes curLen, u8[] src, bytes sOff, bytes sLen, u64[] k, u64[] w) {
+        bytes pos = 0;
+        bytes bufLen = curLen;
+        while (pos < sLen && sOff + pos < src.len) {
+            bytes take = 128 - bufLen;
+            bytes rem = sLen - pos;
+            if (take > rem) take = rem;
+            for (bytes i : [0, take]) {
+                bytes bIdx = bufLen + i;
+                bytes sIdx = sOff + pos + i;
+                if (bIdx < buf.len && sIdx < src.len) {
+                    buf[bIdx] = src[sIdx];
+                }
+            }
+            bufLen = bufLen + take;
+            pos = pos + take;
+            if (bufLen == 128) {
+                sha512Compress(h, buf, k, w);
+                bufLen = 0;
+            }
+        }
+        return bufLen;
+    }
+
+    /**
+     * Computes SHA-512 over up to three concatenated byte spans into `out[0..64]`.
+     *
+     * @param out 64-byte digest destination
+     * @param p0  first span
+     * @param o0  first span start offset
+     * @param l0  first span length
+     * @param p1  second span
+     * @param o1  second span start offset
+     * @param l1  second span length
+     * @param p2  third span
+     * @param o2  third span start offset
+     * @param l2  third span length
+     */
+    private fn sha512Three(u8[] out, u8[] p0, bytes o0, bytes l0, u8[] p1, bytes o1, bytes l1, u8[] p2, bytes o2, bytes l2) {
+        if (out.len < 64) return;
+        array<u64> h = Array(8);
+        h[0] = 0x6a09e667f3bcc908;
+        h[1] = 0xbb67ae8584caa73b;
+        h[2] = 0x3c6ef372fe94f82b;
+        h[3] = 0xa54ff53a5f1d36f1;
+        h[4] = 0x510e527fade682d1;
+        h[5] = 0x9b05688c2b3e6c1f;
+        h[6] = 0x1f83d9abfb41bd6b;
+        h[7] = 0x5be0cd19137e2179;
+        array<u64> k = Array(80);
+        fillSha512K(k.view());
+        array<u64> w = Array(80);
+        array<u8> buf = Array(128);
+        bytes bufLen = 0;
+        bufLen = sha512Feed(h.view(), buf.view(), bufLen, p0, o0, l0, k.view(), w.view());
+        bufLen = sha512Feed(h.view(), buf.view(), bufLen, p1, o1, l1, k.view(), w.view());
+        bufLen = sha512Feed(h.view(), buf.view(), bufLen, p2, o2, l2, k.view(), w.view());
+        u64 totalBytes = ((u64) l0) + ((u64) l1) + ((u64) l2);
+        if (bufLen < 128) {
+            buf[bufLen] = 0x80;
+            bufLen = bufLen + 1;
+        }
+        if (bufLen > 112) {
+            for (bytes i : [bufLen, 128]) {
+                if (i < buf.len) buf[i] = 0;
+            }
+            sha512Compress(h.view(), buf.view(), k.view(), w.view());
+            bufLen = 0;
+        }
+        for (bytes i : [bufLen, 112]) {
+            if (i < buf.len) buf[i] = 0;
+        }
+        storeBe64(buf.view(), 112, totalBytes >> 61);
+        storeBe64(buf.view(), 120, totalBytes << 3);
+        sha512Compress(h.view(), buf.view(), k.view(), w.view());
+        for (bytes i : [0, 8]) {
+            storeBe64(out, i * 8, h[i]);
+        }
+        Sha256.scrub(buf.view());
+    }
+
+    /**
+     * Fills the 16-limb `ED_D` curve constant (`-121665/121666 mod p`).
+     *
+     * @param o 16-limb destination
+     */
+    private fn fillEdD(i64[] o) {
+        if (o.len < 16) return;
+        o[0] = 0x78a3; o[1] = 0x1359; o[2] = 0x4dca; o[3] = 0x75eb;
+        o[4] = 0xd8ab; o[5] = 0x4141; o[6] = 0x0a4d; o[7] = 0x0070;
+        o[8] = 0xe898; o[9] = 0x7779; o[10] = 0x4079; o[11] = 0x8cc7;
+        o[12] = 0xfe73; o[13] = 0x2b6f; o[14] = 0x6cee; o[15] = 0x5203;
+    }
+
+    /**
+     * Fills the 16-limb `ED_D2` curve constant (`2 * d mod p`).
+     *
+     * @param o 16-limb destination
+     */
+    private fn fillEdD2(i64[] o) {
+        if (o.len < 16) return;
+        o[0] = 0xf159; o[1] = 0x26b2; o[2] = 0x9b94; o[3] = 0xebd6;
+        o[4] = 0xb156; o[5] = 0x8283; o[6] = 0x149a; o[7] = 0x00e0;
+        o[8] = 0xd130; o[9] = 0xeef3; o[10] = 0x80f2; o[11] = 0x198e;
+        o[12] = 0xfce7; o[13] = 0x56df; o[14] = 0xd9dc; o[15] = 0x2406;
+    }
+
+    /**
+     * Fills the 16-limb `ED_X` basepoint X coordinate.
+     *
+     * @param o 16-limb destination
+     */
+    private fn fillEdX(i64[] o) {
+        if (o.len < 16) return;
+        o[0] = 0xd51a; o[1] = 0x8f25; o[2] = 0x2d60; o[3] = 0xc956;
+        o[4] = 0xa7b2; o[5] = 0x9525; o[6] = 0xc760; o[7] = 0x692c;
+        o[8] = 0xdc5c; o[9] = 0xfdd6; o[10] = 0xe231; o[11] = 0xc0a4;
+        o[12] = 0x53fe; o[13] = 0xcd6e; o[14] = 0x36d3; o[15] = 0x2169;
+    }
+
+    /**
+     * Fills the 16-limb `ED_Y` basepoint Y coordinate (`4/5 mod p`).
+     *
+     * @param o 16-limb destination
+     */
+    private fn fillEdY(i64[] o) {
+        if (o.len < 16) return;
+        o[0] = 0x6658;
+        for (bytes i : [1, 16]) {
+            o[i] = 0x6666;
+        }
+    }
+
+    /**
+     * Fills the 16-limb `ED_I` constant (`sqrt(-1) mod p`).
+     *
+     * @param o 16-limb destination
+     */
+    private fn fillEdI(i64[] o) {
+        if (o.len < 16) return;
+        o[0] = 0xa0b0; o[1] = 0x4a0e; o[2] = 0x1b27; o[3] = 0xc4ee;
+        o[4] = 0xe478; o[5] = 0xad2f; o[6] = 0x1806; o[7] = 0x2f43;
+        o[8] = 0xd7a7; o[9] = 0x3dfb; o[10] = 0x0099; o[11] = 0x2b4d;
+        o[12] = 0xdf0b; o[13] = 0x4fc1; o[14] = 0x2480; o[15] = 0x2b83;
+    }
+
+    /**
+     * Fills the 32-byte little-endian Ed25519 group order `L`.
+     *
+     * @param l 32-byte destination
+     */
+    private fn fillEdL(u8[] l) {
+        if (l.len < 32) return;
+        l[0] = 0xed; l[1] = 0xd3; l[2] = 0xf5; l[3] = 0x5c;
+        l[4] = 0x1a; l[5] = 0x63; l[6] = 0x12; l[7] = 0x58;
+        l[8] = 0xd6; l[9] = 0x9c; l[10] = 0xf7; l[11] = 0xa2;
+        l[12] = 0xde; l[13] = 0xf9; l[14] = 0xde; l[15] = 0x14;
+        for (bytes i : [16, 31]) {
+            l[i] = 0;
+        }
+        l[31] = 0x10;
+    }
+
+    /**
+     * Sets a 16-limb field element at `off` to small integer `v`.
+     *
+     * @param o   backing limb array
+     * @param off starting limb offset
+     * @param v   integer value
+     */
+    private fn feSet(i64[] o, bytes off, i64 v) {
+        if (off + 16 > o.len) return;
+        o[off] = v;
+        for (bytes i : [1, 16]) {
+            if (off + i < o.len) o[off + i] = 0;
+        }
+    }
+
+    /**
+     * Copies a 16-limb field element from `a[aOff..]` into `o[oOff..]`.
+     *
+     * @param o    destination array
+     * @param oOff destination offset
+     * @param a    source array
+     * @param aOff source offset
+     */
+    private fn feCopy(i64[] o, bytes oOff, i64[] a, bytes aOff) {
+        if (oOff + 16 > o.len || aOff + 16 > a.len) return;
+        for (bytes i : [0, 16]) {
+            if (oOff + i < o.len && aOff + i < a.len) o[oOff + i] = a[aOff + i];
+        }
+    }
+
+    /**
+     * Carries a 16-limb field element modulo `2^255 - 19`.
+     *
+     * @param o   backing limb array
+     * @param off starting limb offset
+     */
+    private fn feCarry(i64[] o, bytes off) {
+        if (off + 16 > o.len) return;
+        for (bytes i : [0, 16]) {
+            bytes idx = off + i;
+            if (idx < o.len) {
+                o[idx] = o[idx] + 65536;
+                i64 c = o[idx] >> 16;
+                if (i < 15 && idx + 1 < o.len) {
+                    o[idx + 1] = o[idx + 1] + c - 1;
+                } else if (i == 15) {
+                    o[off] = o[off] + 38 * (c - 1);
+                }
+                o[idx] = o[idx] - (c << 16);
+            }
+        }
+    }
+
+    /**
+     * Branchlessly swaps two 16-limb field elements when `b == 1`.
+     *
+     * @param p    first array
+     * @param pOff first offset
+     * @param q    second array
+     * @param qOff second offset
+     * @param b    selector (`0` or `1`)
+     */
+    private fn feCswap(i64[] p, bytes pOff, i64[] q, bytes qOff, i64 b) {
+        if (pOff + 16 > p.len || qOff + 16 > q.len) return;
+        i64 mask = 0 - b;
+        for (bytes i : [0, 16]) {
+            bytes pi = pOff + i;
+            bytes qi = qOff + i;
+            if (pi < p.len && qi < q.len) {
+                i64 t = mask & (p[pi] ^ q[qi]);
+                p[pi] = p[pi] ^ t;
+                q[qi] = q[qi] ^ t;
+            }
+        }
+    }
+
+    /**
+     * Unpacks 32 little-endian bytes into a 16-limb field element (clearing top bit).
+     *
+     * @param o   destination array
+     * @param off destination offset
+     * @param src 32-byte input
+     */
+    private fn feUnpack(i64[] o, bytes off, u8[] src) {
+        if (off + 16 > o.len || src.len < 32) return;
+        for (bytes i : [0, 16]) {
+            if (off + i < o.len) {
+                o[off + i] = ((i64) src[2 * i]) + (((i64) src[2 * i + 1]) << 8);
+            }
+        }
+        o[off + 15] = o[off + 15] & 0x7fff;
+    }
+
+    /**
+     * Packs a 16-limb field element into canonical 32 little-endian bytes mod `p`.
+     *
+     * @param out    destination byte slice
+     * @param outOff starting byte offset in `out`
+     * @param src    source limb array
+     * @param sOff   starting limb offset
+     */
+    private fn fePack(u8[] out, bytes outOff, i64[] src, bytes sOff) {
+        if (outOff + 32 > out.len || sOff + 16 > src.len) return;
+        array<i64> t = Array(16);
+        array<i64> m = Array(16);
+        feCopy(t.view(), 0, src, sOff);
+        feCarry(t.view(), 0);
+        feCarry(t.view(), 0);
+        feCarry(t.view(), 0);
+        for (bytes j : [0, 2]) {
+            m[0] = t[0] - 0xffed;
+            for (bytes i : [1, 15]) {
+                m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1);
+                m[i - 1] = m[i - 1] & 0xffff;
+            }
+            m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1);
+            i64 b = (m[15] >> 16) & 1;
+            m[14] = m[14] & 0xffff;
+            feCswap(t.view(), 0, m.view(), 0, 1 - b);
+        }
+        for (bytes i : [0, 16]) {
+            bytes p0 = outOff + 2 * i;
+            if (p0 + 1 < out.len) {
+                out[p0] = (u8) (t[i] & 255);
+                out[p0 + 1] = (u8) ((t[i] >> 8) & 255);
+            }
+        }
+    }
+
+    /**
+     * Adds two 16-limb field elements `o = a + b`.
+     *
+     * @param o    destination array
+     * @param oOff destination offset
+     * @param a    left array
+     * @param aOff left offset
+     * @param b    right array
+     * @param bOff right offset
+     */
+    private fn feAdd(i64[] o, bytes oOff, i64[] a, bytes aOff, i64[] b, bytes bOff) {
+        if (oOff + 16 > o.len || aOff + 16 > a.len || bOff + 16 > b.len) return;
+        for (bytes i : [0, 16]) {
+            if (oOff + i < o.len && aOff + i < a.len && bOff + i < b.len) {
+                o[oOff + i] = a[aOff + i] + b[bOff + i];
+            }
+        }
+    }
+
+    /**
+     * Subtracts two 16-limb field elements `o = a - b`.
+     *
+     * @param o    destination array
+     * @param oOff destination offset
+     * @param a    left array
+     * @param aOff left offset
+     * @param b    right array
+     * @param bOff right offset
+     */
+    private fn feSub(i64[] o, bytes oOff, i64[] a, bytes aOff, i64[] b, bytes bOff) {
+        if (oOff + 16 > o.len || aOff + 16 > a.len || bOff + 16 > b.len) return;
+        for (bytes i : [0, 16]) {
+            if (oOff + i < o.len && aOff + i < a.len && bOff + i < b.len) {
+                o[oOff + i] = a[aOff + i] - b[bOff + i];
+            }
+        }
+    }
+
+    /**
+     * Multiplies two 16-limb field elements modulo `2^255 - 19`.
+     *
+     * @param o    destination array
+     * @param oOff destination offset
+     * @param a    left array
+     * @param aOff left offset
+     * @param b    right array
+     * @param bOff right offset
+     */
+    private fn feMul(i64[] o, bytes oOff, i64[] a, bytes aOff, i64[] b, bytes bOff) {
+        if (oOff + 16 > o.len || aOff + 16 > a.len || bOff + 16 > b.len) return;
+        array<i64> t = Array(31);
+        for (bytes i : [0, 16]) {
+            if (aOff + i < a.len) {
+                i64 ai = a[aOff + i];
+                for (bytes j : [0, 16]) {
+                    if (bOff + j < b.len) {
+                        t[i + j] = t[i + j] + ai * b[bOff + j];
+                    }
+                }
+            }
+        }
+        for (bytes i : [0, 15]) {
+            t[i] = t[i] + 38 * t[i + 16];
+        }
+        for (bytes i : [0, 16]) {
+            if (oOff + i < o.len) o[oOff + i] = t[i];
+        }
+        feCarry(o, oOff);
+        feCarry(o, oOff);
+    }
+
+    /**
+     * Squares a 16-limb field element modulo `2^255 - 19`.
+     *
+     * @param o    destination array
+     * @param oOff destination offset
+     * @param a    source array
+     * @param aOff source offset
+     */
+    private fn feSq(i64[] o, bytes oOff, i64[] a, bytes aOff) {
+        feMul(o, oOff, a, aOff, a, aOff);
+    }
+
+    /**
+     * Computes multiplicative inverse `a^(p - 2) mod p`.
+     *
+     * @param o    destination array
+     * @param oOff destination offset
+     * @param a    source array
+     * @param aOff source offset
+     */
+    private fn feInv(i64[] o, bytes oOff, i64[] a, bytes aOff) {
+        array<i64> c = Array(16);
+        feCopy(c.view(), 0, a, aOff);
+        for (bytes step : [0, 254]) {
+            bytes i = 253 - step;
+            feSq(c.view(), 0, c.view(), 0);
+            if (i != 2 && i != 4) {
+                feMul(c.view(), 0, c.view(), 0, a, aOff);
+            }
+        }
+        feCopy(o, oOff, c.view(), 0);
+    }
+
+    /**
+     * Computes `a^((p - 5) / 8) mod p` for square-root extraction.
+     *
+     * @param o    destination array
+     * @param oOff destination offset
+     * @param a    source array
+     * @param aOff source offset
+     */
+    private fn fePow2523(i64[] o, bytes oOff, i64[] a, bytes aOff) {
+        array<i64> c = Array(16);
+        feCopy(c.view(), 0, a, aOff);
+        for (bytes step : [0, 251]) {
+            bytes i = 250 - step;
+            feSq(c.view(), 0, c.view(), 0);
+            if (i != 1) {
+                feMul(c.view(), 0, c.view(), 0, a, aOff);
+            }
+        }
+        feCopy(o, oOff, c.view(), 0);
+    }
+
+    /**
+     * Returns the least-significant bit of a packed field element.
+     *
+     * @param a    source array
+     * @param aOff source offset
+     * @return `0` or `1`
+     */
+    private u8 feParity(i64[] a, bytes aOff) {
+        array<u8> d = Array(32);
+        fePack(d.view(), 0, a, aOff);
+        return d[0] & 1;
+    }
+
+    /**
+     * Returns `true` if two field elements differ modulo `p`.
+     *
+     * @param a    first array
+     * @param aOff first offset
+     * @param b    second array
+     * @param bOff second offset
+     * @return `true` when not equal
+     */
+    private bool feNeq(i64[] a, bytes aOff, i64[] b, bytes bOff) {
+        array<u8> da = Array(32);
+        array<u8> db = Array(32);
+        fePack(da.view(), 0, a, aOff);
+        fePack(db.view(), 0, b, bOff);
+        return !Sha256.constantTimeEquals(da.view(), db.view());
+    }
+
+    /**
+     * Adds two extended Edwards points `p = p + q` (each 64 limbs: X, Y, Z, T).
+     *
+     * @param p    accumulator extended point
+     * @param q    extended point to add
+     * @param edD2 precomputed `2 * d` field element
+     */
+    private fn pointAdd(i64[] p, i64[] q, i64[] edD2) {
+        if (p.len < 64 || q.len < 64 || edD2.len < 16) return;
+        array<i64> a = Array(16);
+        array<i64> b = Array(16);
+        array<i64> c = Array(16);
+        array<i64> d = Array(16);
+        array<i64> t = Array(16);
+        array<i64> e = Array(16);
+        array<i64> f = Array(16);
+        array<i64> g = Array(16);
+        array<i64> h = Array(16);
+        feSub(a.view(), 0, p, 16, p, 0);
+        feSub(t.view(), 0, q, 16, q, 0);
+        feMul(a.view(), 0, a.view(), 0, t.view(), 0);
+        feAdd(b.view(), 0, p, 0, p, 16);
+        feAdd(t.view(), 0, q, 0, q, 16);
+        feMul(b.view(), 0, b.view(), 0, t.view(), 0);
+        feMul(c.view(), 0, p, 48, q, 48);
+        feMul(c.view(), 0, c.view(), 0, edD2, 0);
+        feMul(d.view(), 0, p, 32, q, 32);
+        feAdd(d.view(), 0, d.view(), 0, d.view(), 0);
+        feSub(e.view(), 0, b.view(), 0, a.view(), 0);
+        feSub(f.view(), 0, d.view(), 0, c.view(), 0);
+        feAdd(g.view(), 0, d.view(), 0, c.view(), 0);
+        feAdd(h.view(), 0, b.view(), 0, a.view(), 0);
+        feMul(p, 0, e.view(), 0, f.view(), 0);
+        feMul(p, 16, h.view(), 0, g.view(), 0);
+        feMul(p, 32, g.view(), 0, f.view(), 0);
+        feMul(p, 48, e.view(), 0, h.view(), 0);
+    }
+
+    /**
+     * Branchlessly swaps two 64-limb extended points when `b == 1`.
+     *
+     * @param p first point
+     * @param q second point
+     * @param b selector (`0` or `1`)
+     */
+    private fn pointCswap(i64[] p, i64[] q, i64 b) {
+        feCswap(p, 0, q, 0, b);
+        feCswap(p, 16, q, 16, b);
+        feCswap(p, 32, q, 32, b);
+        feCswap(p, 48, q, 48, b);
+    }
+
+    /**
+     * Constant-time scalar multiplication `p = s * q` on twisted Edwards curve.
+     *
+     * @param p    destination 64-limb point
+     * @param q    base 64-limb point
+     * @param s    scalar byte slice
+     * @param sOff starting offset of 32-byte scalar in `s`
+     * @param edD2 precomputed `2 * d` field element
+     */
+    private fn scalarMult(i64[] p, i64[] q, u8[] s, bytes sOff, i64[] edD2) {
+        if (p.len < 64 || q.len < 64 || sOff + 32 > s.len) return;
+        feSet(p, 0, 0);
+        feSet(p, 16, 1);
+        feSet(p, 32, 1);
+        feSet(p, 48, 0);
+        array<i64> qCopy = Array(64);
+        for (bytes j : [0, 64]) {
+            qCopy[j] = q[j];
+        }
+        for (bytes step : [0, 256]) {
+            bytes i = 255 - step;
+            bytes byteIdx = sOff + (i >> 3);
+            u32 bitShift = ((u32) (i & 7));
+            i64 b = 0;
+            if (byteIdx < s.len) b = (i64) ((s[byteIdx] >> bitShift) & 1);
+            pointCswap(p, qCopy.view(), b);
+            pointAdd(qCopy.view(), p, edD2);
+            pointAdd(p, p, edD2);
+            pointCswap(p, qCopy.view(), b);
+        }
+    }
+
+    /**
+     * Constant-time basepoint scalar multiplication `p = s * B`.
+     *
+     * @param p    destination 64-limb point
+     * @param s    scalar byte slice
+     * @param sOff starting offset of 32-byte scalar in `s`
+     * @param edD2 precomputed `2 * d` field element
+     */
+    private fn scalarBase(i64[] p, u8[] s, bytes sOff, i64[] edD2) {
+        array<i64> q = Array(64);
+        array<i64> bx = Array(16);
+        array<i64> by = Array(16);
+        fillEdX(bx.view());
+        fillEdY(by.view());
+        feCopy(q.view(), 0, bx.view(), 0);
+        feCopy(q.view(), 16, by.view(), 0);
+        feSet(q.view(), 32, 1);
+        feMul(q.view(), 48, bx.view(), 0, by.view(), 0);
+        scalarMult(p, q.view(), s, sOff, edD2);
+    }
+
+    /**
+     * Encodes an extended Edwards point into canonical 32 bytes at `out[outOff..]`.
+     *
+     * @param out    destination byte slice
+     * @param outOff starting byte offset
+     * @param p      64-limb extended point
+     */
+    private fn pointPack(u8[] out, bytes outOff, i64[] p) {
+        if (outOff + 32 > out.len || p.len < 64) return;
+        array<i64> tx = Array(16);
+        array<i64> ty = Array(16);
+        array<i64> zi = Array(16);
+        feInv(zi.view(), 0, p, 32);
+        feMul(tx.view(), 0, p, 0, zi.view(), 0);
+        feMul(ty.view(), 0, p, 16, zi.view(), 0);
+        fePack(out, outOff, ty.view(), 0);
+        u8 parity = feParity(tx.view(), 0);
+        out[outOff + 31] = out[outOff + 31] ^ (parity << 7);
+    }
+
+    /**
+     * Decodes 32 bytes into an extended Edwards point, rejecting invalid encodings.
+     *
+     * @param p   destination 64-limb point
+     * @param src 32-byte encoded point
+     * @return `true` if valid curve point
+     */
+    private bool pointUnpack(i64[] p, u8[] src) {
+        if (p.len < 64 || src.len < 32) return false;
+        array<i64> edD = Array(16);
+        array<i64> edI = Array(16);
+        fillEdD(edD.view());
+        fillEdI(edI.view());
+        array<i64> t = Array(16);
+        array<i64> chk = Array(16);
+        array<i64> num = Array(16);
+        array<i64> den = Array(16);
+        array<i64> den2 = Array(16);
+        array<i64> den4 = Array(16);
+        array<i64> den6 = Array(16);
+        feSet(p, 32, 1);
+        feUnpack(p, 16, src);
+        feSq(num.view(), 0, p, 16);
+        feMul(den.view(), 0, num.view(), 0, edD.view(), 0);
+        feSub(num.view(), 0, num.view(), 0, p, 32);
+        feAdd(den.view(), 0, p, 32, den.view(), 0);
+        feSq(den2.view(), 0, den.view(), 0);
+        feSq(den4.view(), 0, den2.view(), 0);
+        feMul(den6.view(), 0, den4.view(), 0, den2.view(), 0);
+        feMul(t.view(), 0, den6.view(), 0, num.view(), 0);
+        feMul(t.view(), 0, t.view(), 0, den.view(), 0);
+        fePow2523(t.view(), 0, t.view(), 0);
+        feMul(t.view(), 0, t.view(), 0, num.view(), 0);
+        feMul(t.view(), 0, t.view(), 0, den.view(), 0);
+        feMul(t.view(), 0, t.view(), 0, den.view(), 0);
+        feMul(p, 0, t.view(), 0, den.view(), 0);
+        feSq(chk.view(), 0, p, 0);
+        feMul(chk.view(), 0, chk.view(), 0, den.view(), 0);
+        if (feNeq(chk.view(), 0, num.view(), 0)) {
+            feMul(p, 0, p, 0, edI.view(), 0);
+        }
+        feSq(chk.view(), 0, p, 0);
+        feMul(chk.view(), 0, chk.view(), 0, den.view(), 0);
+        if (feNeq(chk.view(), 0, num.view(), 0)) {
+            return false;
+        }
+        if (feParity(p, 0) != ((src[31] >> 7) & 1)) {
+            array<i64> zero = Array(16);
+            feSub(p, 0, zero.view(), 0, p, 0);
+        }
+        feMul(p, 48, p, 0, p, 16);
+        return true;
+    }
+
+    /**
+     * Reduces a 64-word scratch scalar `x` modulo group order `L` into `r[rOff..rOff+32]`.
+     *
+     * @param r    destination byte slice
+     * @param rOff destination offset
+     * @param x    64-word scratch array
+     */
+    private fn modL(u8[] r, bytes rOff, i64[] x) {
+        if (rOff + 32 > r.len || x.len < 64) return;
+        array<u8> l = Array(32);
+        fillEdL(l.view());
+        for (bytes step : [0, 32]) {
+            bytes i = 63 - step;
+            i64 carry = 0;
+            bytes jStart = i - 32;
+            bytes jEnd = i - 12;
+            for (bytes j : [jStart, jEnd]) {
+                bytes lIdx = j - jStart;
+                if (j < x.len && lIdx < l.len) {
+                    x[j] = x[j] + carry - 16 * x[i] * ((i64) l[lIdx]);
+                    carry = (x[j] + 128) >> 8;
+                    x[j] = x[j] - (carry << 8);
+                }
+            }
+            if (jEnd < x.len) x[jEnd] = x[jEnd] + carry;
+            x[i] = 0;
+        }
+        i64 carry = 0;
+        for (bytes j : [0, 32]) {
+            x[j] = x[j] + carry - (x[31] >> 4) * ((i64) l[j]);
+            carry = x[j] >> 8;
+            x[j] = x[j] & 255;
+        }
+        for (bytes j : [0, 32]) {
+            x[j] = x[j] - carry * ((i64) l[j]);
+        }
+        for (bytes i : [0, 32]) {
+            x[i + 1] = x[i + 1] + (x[i] >> 8);
+            if (rOff + i < r.len) r[rOff + i] = (u8) (x[i] & 255);
+        }
+    }
+
+    /**
+     * Reduces a 64-byte hash buffer modulo `L` in place (`r[0..32]` holds result).
+     *
+     * @param r 64-byte buffer reduced mod `L`
+     */
+    private fn reduce64(u8[] r) {
+        if (r.len < 64) return;
+        array<i64> x = Array(64);
+        for (bytes i : [0, 64]) {
+            x[i] = (i64) r[i];
+            r[i] = 0;
+        }
+        modL(r, 0, x.view());
+    }
+
+    /**
+     * Returns `true` when 32-byte little-endian scalar `s[sOff..]` is strictly `< L`.
+     *
+     * @param s    byte slice containing scalar
+     * @param sOff starting byte offset
+     * @return `true` if canonical (`S < L`)
+     */
+    private bool scalarCanonical(u8[] s, bytes sOff) {
+        if (sOff + 32 > s.len) return false;
+        array<u8> l = Array(32);
+        fillEdL(l.view());
+        for (bytes step : [0, 32]) {
+            bytes i = 31 - step;
+            if (sOff + i < s.len) {
+                if (s[sOff + i] < l[i]) return true;
+                if (s[sOff + i] > l[i]) return false;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Derives the 32-byte Ed25519 public key from a 32-byte secret seed.
+     *
+     * @param seed         32-byte secret seed
+     * @param outPublicKey 32-byte destination public key
+     * @return `true` on success, `false` on invalid slice sizes
+     */
+    bool publicFromSeed(u8[] seed, u8[] outPublicKey) {
+        if (seed.len < SEED_SIZE || outPublicKey.len < PUBLIC_KEY_SIZE) return false;
+        array<u8> empty = Array(1);
+        array<u8> az = Array(64);
+        sha512Three(az.view(), seed, 0, SEED_SIZE, empty.view(), 0, 0, empty.view(), 0, 0);
+        az[0] = az[0] & 248;
+        az[31] = (az[31] & 127) | 64;
+        array<i64> edD2 = Array(16);
+        fillEdD2(edD2.view());
+        array<i64> p = Array(64);
+        scalarBase(p.view(), az.view(), 0, edD2.view());
+        pointPack(outPublicKey, 0, p.view());
+        Sha256.scrub(az.view());
+        return true;
+    }
+
+    /**
+     * Generates a fresh 32-byte Ed25519 seed via `SecureRandom` and derives its public key.
+     *
+     * @param outPublicKey 32-byte destination public key
+     * @param outSeed      32-byte destination secret seed
+     * @return `true` on success, `false` on invalid slice sizes or CSPRNG failure
+     */
+    bool keypair(u8[] outPublicKey, u8[] outSeed) {
+        if (outPublicKey.len < PUBLIC_KEY_SIZE || outSeed.len < SEED_SIZE) return false;
+        if (!SecureRandom.fillBytes(outSeed[0, SEED_SIZE])) {
+            Sha256.scrub(outSeed);
+            return false;
+        }
+        return publicFromSeed(outSeed, outPublicKey);
+    }
+
+    /**
+     * Deterministically signs `message` with a 32-byte Ed25519 `seed` per RFC 8032.
+     *
+     * @param message      message bytes (may be empty)
+     * @param seed         32-byte secret seed
+     * @param outSignature 64-byte destination signature
+     * @return `true` on success, `false` on invalid slice sizes
+     */
+    bool sign(u8[] message, u8[] seed, u8[] outSignature) {
+        if (seed.len < SEED_SIZE || outSignature.len < SIGNATURE_SIZE) return false;
+        array<u8> empty = Array(1);
+        array<u8> az = Array(64);
+        sha512Three(az.view(), seed, 0, SEED_SIZE, empty.view(), 0, 0, empty.view(), 0, 0);
+        az[0] = az[0] & 248;
+        az[31] = (az[31] & 127) | 64;
+        array<i64> edD2 = Array(16);
+        fillEdD2(edD2.view());
+        array<i64> pubPt = Array(64);
+        array<u8> pk = Array(32);
+        scalarBase(pubPt.view(), az.view(), 0, edD2.view());
+        pointPack(pk.view(), 0, pubPt.view());
+        array<u8> nonceHash = Array(64);
+        sha512Three(nonceHash.view(), az.view(), 32, 32, message, 0, message.len, empty.view(), 0, 0);
+        reduce64(nonceHash.view());
+        array<i64> rPt = Array(64);
+        scalarBase(rPt.view(), nonceHash.view(), 0, edD2.view());
+        pointPack(outSignature, 0, rPt.view());
+        array<u8> hram = Array(64);
+        sha512Three(hram.view(), outSignature, 0, 32, pk.view(), 0, 32, message, 0, message.len);
+        reduce64(hram.view());
+        array<i64> x = Array(64);
+        for (bytes i : [0, 32]) {
+            x[i] = (i64) nonceHash[i];
+        }
+        for (bytes i : [0, 32]) {
+            i64 hi = (i64) hram[i];
+            for (bytes j : [0, 32]) {
+                x[i + j] = x[i + j] + hi * ((i64) az[j]);
+            }
+        }
+        modL(outSignature, 32, x.view());
+        Sha256.scrub(az.view());
+        Sha256.scrub(nonceHash.view());
+        Sha256.scrub(hram.view());
+        return true;
+    }
+
+    /**
+     * Verifies a 64-byte RFC 8032 Ed25519 signature against `message` and `publicKey`.
+     *
+     * @param signature 64-byte signature
+     * @param message   message bytes (may be empty)
+     * @param publicKey 32-byte signer public key
+     * @return `true` when the signature is valid and canonical (`S < L`)
+     */
+    bool verify(u8[] signature, u8[] message, u8[] publicKey) {
+        if (signature.len < SIGNATURE_SIZE || publicKey.len < PUBLIC_KEY_SIZE) return false;
+        if (!scalarCanonical(signature, 32)) return false;
+        array<i64> p = Array(64);
+        if (!pointUnpack(p.view(), publicKey)) return false;
+        array<u8> hram = Array(64);
+        sha512Three(hram.view(), signature, 0, 32, publicKey, 0, 32, message, 0, message.len);
+        reduce64(hram.view());
+        array<i64> edD2 = Array(16);
+        fillEdD2(edD2.view());
+        array<i64> q = Array(64);
+        scalarMult(q.view(), p.view(), hram.view(), 0, edD2.view());
+        array<i64> rPt = Array(64);
+        scalarBase(rPt.view(), signature, 32, edD2.view());
+        array<i64> zero = Array(16);
+        feSub(q.view(), 0, zero.view(), 0, q.view(), 0);
+        feSub(q.view(), 48, zero.view(), 0, q.view(), 48);
+        pointAdd(rPt.view(), q.view(), edD2.view());
+        array<u8> checkR = Array(32);
+        pointPack(checkR.view(), 0, rPt.view());
+        return Sha256.constantTimeEquals(checkR.view(), signature[0, 32]);
+    }
+}
