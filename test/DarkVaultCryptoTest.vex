@@ -1,0 +1,526 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package vex.test
+
+#import vex.lang.Console
+#import vex.lang.String
+#import vex.lang.UTF8
+#import vex.security.DarkVaultCrypto
+#import vex.security.aead.ChaCha20Poly1305
+#import vex.security.hash.Blake2b
+#import vex.security.hash.Sha256
+#import vex.security.kdf.Argon2id
+#import vex.security.kdf.Hkdf
+#import vex.security.kx.X25519
+#import vex.security.random.EntropyHarvest
+#import vex.security.random.SecureRandom
+#import vex.security.sign.Ed25519
+#import vex.security.vault.VexBurnBook
+#import vex.security.vault.VexFrame
+#import vex.security.vault.VexKeyslotTable
+#import vex.security.vault.VexOtp
+
+/**
+ * Full NIST / RFC / darkvault verification suite for the pure-Vex
+ * `vex.security.*` cryptography and vault packages.
+ *
+ * Covers SHA-256 (FIPS 180-4), BLAKE2b (RFC 7693), HKDF-SHA256 (RFC 5869),
+ * Argon2id (RFC 9106), ChaCha20-Poly1305 (RFC 8439), X25519 (RFC 7748),
+ * Ed25519 (RFC 8032), `VexFrame`, `VexKeyslotTable`, `VexOtp`, `VexBurnBook`,
+ * `EntropyHarvest`, and `DarkVaultCrypto` facade + audit flags.
+ *
+ * Example:
+ * ```vex
+ * DarkVaultCryptoTest.main();
+ * ```
+ *
+ * @field passed number of passing assertions
+ * @field failed number of failing assertions
+ */
+class DarkVaultCryptoTest {
+    struct {
+        i32 passed,
+        i32 failed
+    }
+
+    /**
+     * Constructs a fresh test counter.
+     */
+    construct() {
+        self.passed = 0;
+        self.failed = 0;
+    }
+
+    /**
+     * Records one assertion result.
+     *
+     * @param self test runner
+     * @param cond condition expected to be true
+     * @param msg  assertion label
+     */
+    private fn check(self, bool cond, string msg) {
+        if (cond) {
+            self.passed = self.passed + 1;
+        } else {
+            self.failed = self.failed + 1;
+            Console.println(String.concatenate("FAIL: ", msg));
+        }
+    }
+
+    /**
+     * Decodes a lowercase hex string into a new `array<u8>`.
+     *
+     * @param hex even-length lowercase hex string
+     * @return decoded byte array
+     */
+    private array<u8> fromHex(string hex) {
+        bytes n = hex.len / 2;
+        array<u8> out = Array(n);
+        for (bytes i : [0, n]) {
+            bytes p = i * 2;
+            if (p + 1 < hex.len && i < out.len) {
+                u8 c0 = (u8) hex[p];
+                u8 c1 = (u8) hex[p + 1];
+                u8 hi = c0 >= 97 ? (c0 - 87) : (c0 - 48);
+                u8 lo = c1 >= 97 ? (c1 - 87) : (c1 - 48);
+                out[i] = (hi << 4) | lo;
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Encodes `src` as a lowercase hex string.
+     *
+     * @param src input bytes
+     * @return lowercase hex string
+     */
+    private string toHex(u8[] src) {
+        array<u8> hexBytes = Array(src.len * 2);
+        (fn) SecureRandom.encodeHex(src, hexBytes.view());
+        array<utf8> chars = Array(hexBytes.len);
+        for (bytes i : [0, hexBytes.len]) {
+            if (i < chars.len) chars[i] = (utf8) hexBytes[i];
+        }
+        return UTF8.toString(chars.view());
+    }
+
+    /**
+     * Copies a string's ASCII/UTF-8 bytes into an `array<u8>`.
+     *
+     * @param s input string
+     * @return byte array
+     */
+    private array<u8> strBytes(string s) {
+        array<u8> out = Array(s.len);
+        for (bytes i : [0, s.len]) {
+            out[i] = (u8) s[i];
+        }
+        return out;
+    }
+
+    /**
+     * Verifies `EXTERNAL_AUDIT_REQUIRED == true` across every crypto/vault class.
+     *
+     * @param self test runner
+     */
+    private fn testAuditFlags(self) {
+        self.check(DarkVaultCrypto.EXTERNAL_AUDIT_REQUIRED, "DarkVaultCrypto audit flag");
+        self.check(Sha256.EXTERNAL_AUDIT_REQUIRED, "Sha256 audit flag");
+        self.check(Blake2b.EXTERNAL_AUDIT_REQUIRED, "Blake2b audit flag");
+        self.check(Hkdf.EXTERNAL_AUDIT_REQUIRED, "Hkdf audit flag");
+        self.check(Argon2id.EXTERNAL_AUDIT_REQUIRED, "Argon2id audit flag");
+        self.check(ChaCha20Poly1305.EXTERNAL_AUDIT_REQUIRED, "ChaCha20Poly1305 audit flag");
+        self.check(X25519.EXTERNAL_AUDIT_REQUIRED, "X25519 audit flag");
+        self.check(Ed25519.EXTERNAL_AUDIT_REQUIRED, "Ed25519 audit flag");
+        self.check(VexFrame.EXTERNAL_AUDIT_REQUIRED, "VexFrame audit flag");
+        self.check(VexKeyslotTable.EXTERNAL_AUDIT_REQUIRED, "VexKeyslotTable audit flag");
+        self.check(VexOtp.EXTERNAL_AUDIT_REQUIRED, "VexOtp audit flag");
+        self.check(VexBurnBook.EXTERNAL_AUDIT_REQUIRED, "VexBurnBook audit flag");
+        self.check(EntropyHarvest.EXTERNAL_AUDIT_REQUIRED, "EntropyHarvest audit flag");
+    }
+
+    /**
+     * Verifies NIST FIPS 180-4 SHA-256 vectors.
+     *
+     * @param self test runner
+     */
+    private fn testSha256(self) {
+        array<u8> empty = Array(1);
+        array<u8> d0 = Array(32);
+        self.check(DarkVaultCrypto.sha256(empty[0, 0], d0.view()), "sha256 empty succeeds");
+        self.check(
+            String.equals(
+                DarkVaultCryptoTest.toHex(d0.view()),
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            ),
+            "sha256('') matches FIPS 180-4"
+        );
+        array<u8> abc = DarkVaultCryptoTest.strBytes("abc");
+        array<u8> d1 = Array(32);
+        self.check(Sha256.digest(abc.view(), d1.view()), "sha256('abc') succeeds");
+        self.check(
+            String.equals(
+                DarkVaultCryptoTest.toHex(d1.view()),
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            ),
+            "sha256('abc') matches FIPS 180-4"
+        );
+    }
+
+    /**
+     * Verifies RFC 7693 BLAKE2b vectors (empty, 'abc', and keyed MAC).
+     *
+     * @param self test runner
+     */
+    private fn testBlake2b(self) {
+        array<u8> empty = Array(1);
+        array<u8> d64 = Array(64);
+        self.check(DarkVaultCrypto.blake2b(empty[0, 0], 64, d64.view()), "blake2b-512('') succeeds");
+        self.check(
+            String.equals(
+                DarkVaultCryptoTest.toHex(d64.view()),
+                "786a02f742015903c6c6fd852552d272912f4740e15847618a86e217f71f5419d25e1031afee585313896444934eb04b903a685b1448b755d56f701afe9be2ce"
+            ),
+            "blake2b-512('') matches RFC 7693"
+        );
+        array<u8> abc = DarkVaultCryptoTest.strBytes("abc");
+        self.check(Blake2b.digest(abc.view(), 64, d64.view()), "blake2b-512('abc') succeeds");
+        self.check(
+            String.equals(
+                DarkVaultCryptoTest.toHex(d64.view()),
+                "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"
+            ),
+            "blake2b-512('abc') matches RFC 7693"
+        );
+        array<u8> key = DarkVaultCryptoTest.strBytes("secret-key");
+        array<u8> mac1 = Array(32);
+        array<u8> mac2 = Array(32);
+        self.check(DarkVaultCrypto.blake2bKeyed(key.view(), abc.view(), 32, mac1.view()), "blake2b keyed MAC succeeds");
+        self.check(DarkVaultCrypto.blake2b(abc.view(), 32, mac2.view()), "blake2b unkeyed 32B succeeds");
+        self.check(!Sha256.constantTimeEquals(mac1.view(), mac2.view()), "keyed BLAKE2b differs from unkeyed");
+    }
+
+    /**
+     * Verifies RFC 5869 Appendix A.1 HKDF-SHA256 vector.
+     *
+     * @param self test runner
+     */
+    private fn testHkdf(self) {
+        array<u8> ikm = DarkVaultCryptoTest.fromHex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b");
+        array<u8> salt = DarkVaultCryptoTest.fromHex("000102030405060708090a0b0c");
+        array<u8> info = DarkVaultCryptoTest.fromHex("f0f1f2f3f4f5f6f7f8f9");
+        array<u8> prk = Array(32);
+        array<u8> okm = Array(42);
+        self.check(Hkdf.extract(salt.view(), ikm.view(), prk.view()), "Hkdf.extract succeeds");
+        self.check(
+            String.equals(
+                DarkVaultCryptoTest.toHex(prk.view()),
+                "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
+            ),
+            "HKDF-SHA256 PRK matches RFC 5869 A.1"
+        );
+        self.check(DarkVaultCrypto.hkdfSha256(salt.view(), ikm.view(), info.view(), okm.view()), "HKDF derive succeeds");
+        self.check(
+            String.equals(
+                DarkVaultCryptoTest.toHex(okm.view()),
+                "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+            ),
+            "HKDF-SHA256 OKM matches RFC 5869 A.1"
+        );
+    }
+
+    /**
+     * Verifies RFC 9106 Argon2id test vector (m=32, t=3, p=4, tag=32).
+     *
+     * @param self test runner
+     */
+    private fn testArgon2id(self) {
+        array<u8> pass = Array(32);
+        for (bytes i : [0, 32]) pass[i] = 1;
+        array<u8> salt = Array(16);
+        for (bytes i : [0, 16]) salt[i] = 2;
+        array<u8> secret = Array(8);
+        for (bytes i : [0, 8]) secret[i] = 3;
+        array<u8> ad = Array(12);
+        for (bytes i : [0, 12]) ad[i] = 4;
+        array<u8> tag = Array(32);
+        self.check(
+            DarkVaultCrypto.argon2id(32, 3, 4, pass.view(), salt.view(), secret.view(), ad.view(), tag.view()),
+            "Argon2id RFC 9106 derive succeeds"
+        );
+        self.check(
+            String.equals(
+                DarkVaultCryptoTest.toHex(tag.view()),
+                "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"
+            ),
+            "Argon2id tag matches RFC 9106 Section 5.3"
+        );
+    }
+
+    /**
+     * Verifies RFC 8439 Section 2.8.2 ChaCha20-Poly1305 AEAD vector + tamper checks.
+     *
+     * @param self test runner
+     */
+    private fn testAead(self) {
+        array<u8> key = DarkVaultCryptoTest.fromHex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f");
+        array<u8> nonce = DarkVaultCryptoTest.fromHex("070000004041424344454647");
+        array<u8> aad = DarkVaultCryptoTest.fromHex("50515253c0c1c2c3c4c5c6c7");
+        array<u8> pt = DarkVaultCryptoTest.strBytes("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.");
+        array<u8> ct = Array(pt.len);
+        array<u8> tag = Array(16);
+        self.check(DarkVaultCrypto.aeadEncrypt(key.view(), nonce.view(), aad.view(), pt.view(), ct.view(), tag.view()), "AEAD encrypt succeeds");
+        self.check(
+            String.equals(DarkVaultCryptoTest.toHex(tag.view()), "1ae10b594f09e26a7e902ecbd0600691"),
+            "ChaCha20-Poly1305 tag matches RFC 8439 2.8.2"
+        );
+        array<u8> dec = Array(pt.len);
+        self.check(DarkVaultCrypto.aeadDecrypt(key.view(), nonce.view(), aad.view(), ct.view(), tag.view(), dec.view()), "AEAD decrypt succeeds");
+        self.check(Sha256.constantTimeEquals(dec.view(), pt.view()), "AEAD decrypted plaintext matches");
+        if (ct.len >= 6 && dec.len >= 6) {
+            ct[5] = ct[5] ^ 1;
+            self.check(!DarkVaultCrypto.aeadDecrypt(key.view(), nonce.view(), aad.view(), ct.view(), tag.view(), dec.view()), "AEAD rejects tampered ciphertext");
+            self.check(dec[0] == 0 && dec[5] == 0, "AEAD zeroes plaintext buffer on auth failure");
+        }
+    }
+
+    /**
+     * Verifies RFC 7748 Section 6.1 X25519 vectors, zero-point rejection, and keypair ECDH.
+     *
+     * @param self test runner
+     */
+    private fn testX25519(self) {
+        array<u8> alicePriv = DarkVaultCryptoTest.fromHex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+        array<u8> bobPriv = DarkVaultCryptoTest.fromHex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb");
+        string alicePubExp = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a";
+        string bobPubExp = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f";
+        string sharedExp = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742";
+        array<u8> alicePub = Array(32);
+        array<u8> bobPub = Array(32);
+        array<u8> sharedA = Array(32);
+        array<u8> sharedB = Array(32);
+        self.check(
+            DarkVaultCrypto.x25519PublicKey(alicePriv.view(), alicePub.view()) &&
+            String.equals(DarkVaultCryptoTest.toHex(alicePub.view()), alicePubExp),
+            "RFC 7748 Alice public key matches"
+        );
+        self.check(
+            X25519.publicFromSecret(bobPriv.view(), bobPub.view()) &&
+            String.equals(DarkVaultCryptoTest.toHex(bobPub.view()), bobPubExp),
+            "RFC 7748 Bob public key matches"
+        );
+        self.check(
+            DarkVaultCrypto.x25519SharedSecret(alicePriv.view(), bobPub.view(), sharedA.view()) &&
+            String.equals(DarkVaultCryptoTest.toHex(sharedA.view()), sharedExp),
+            "RFC 7748 Alice shared secret matches"
+        );
+        self.check(
+            X25519.sharedSecret(bobPriv.view(), alicePub.view(), sharedB.view()) &&
+            String.equals(DarkVaultCryptoTest.toHex(sharedB.view()), sharedExp),
+            "RFC 7748 Bob shared secret matches"
+        );
+        array<u8> zeroPeer = Array(32);
+        self.check(!X25519.sharedSecret(alicePriv.view(), zeroPeer.view(), sharedA.view()), "X25519 rejects all-zero peer point");
+        array<u8> pub1 = Array(32);
+        array<u8> sec1 = Array(32);
+        array<u8> pub2 = Array(32);
+        array<u8> sec2 = Array(32);
+        self.check(X25519.keypair(pub1.view(), sec1.view()) && X25519.keypair(pub2.view(), sec2.view()), "X25519 keypairs succeed");
+        self.check(
+            X25519.sharedSecret(sec1.view(), pub2.view(), sharedA.view()) &&
+            X25519.sharedSecret(sec2.view(), pub1.view(), sharedB.view()) &&
+            Sha256.constantTimeEquals(sharedA.view(), sharedB.view()),
+            "X25519 random keypairs derive identical shared secret"
+        );
+    }
+
+    /**
+     * Verifies RFC 8032 Section 7.1 Ed25519 vector 1, sign/verify, and tamper rejection.
+     *
+     * @param self test runner
+     */
+    private fn testEd25519(self) {
+        array<u8> seed = DarkVaultCryptoTest.fromHex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+        string expPk = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+        string expSig = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b";
+        array<u8> pk = Array(32);
+        array<u8> sig = Array(64);
+        array<u8> empty = Array(1);
+        self.check(
+            DarkVaultCrypto.ed25519PublicKey(seed.view(), pk.view()) &&
+            String.equals(DarkVaultCryptoTest.toHex(pk.view()), expPk),
+            "RFC 8032 vector 1 public key matches"
+        );
+        self.check(
+            DarkVaultCrypto.ed25519Sign(empty[0, 0], seed.view(), sig.view()) &&
+            String.equals(DarkVaultCryptoTest.toHex(sig.view()), expSig),
+            "RFC 8032 vector 1 signature matches"
+        );
+        self.check(DarkVaultCrypto.ed25519Verify(sig.view(), empty[0, 0], pk.view()), "RFC 8032 vector 1 verifies");
+        array<u8> msg = DarkVaultCryptoTest.strBytes("darkvault pure-vex ed25519 test");
+        array<u8> rpk = Array(32);
+        array<u8> rseed = Array(32);
+        array<u8> rsig = Array(64);
+        self.check(Ed25519.keypair(rpk.view(), rseed.view()), "Ed25519 keypair succeeds");
+        self.check(Ed25519.sign(msg.view(), rseed.view(), rsig.view()), "Ed25519 sign succeeds");
+        self.check(Ed25519.verify(rsig.view(), msg.view(), rpk.view()), "Ed25519 verify succeeds");
+        rsig[10] = rsig[10] ^ 1;
+        self.check(!Ed25519.verify(rsig.view(), msg.view(), rpk.view()), "Ed25519 rejects tampered signature");
+    }
+
+    /**
+     * Verifies `VexFrame` fixed-bucket, Padme logarithmic mode, and tamper rejection.
+     *
+     * @param self test runner
+     */
+    private fn testVexFrame(self) {
+        array<u8> key = Array(32);
+        (fn) SecureRandom.fillBytes(key.view());
+        array<u8> aad = DarkVaultCryptoTest.strBytes("session-42");
+        array<u8> msgA = DarkVaultCryptoTest.strBytes("hi");
+        array<u8> msgB = DarkVaultCryptoTest.strBytes("this is a longer message that still fits inside one 1024-byte bucket");
+        bytes needA = VexFrame.wireSize(VexFrame.PAD_FIXED, 1024, msgA.len);
+        bytes needB = VexFrame.wireSize(VexFrame.PAD_FIXED, 1024, msgB.len);
+        self.check(needA == needB && needA == 20 + 1024 + 16, "VexFrame fixed 1024B hides length");
+        array<u8> wireA = Array(needA);
+        bytes wroteA = DarkVaultCrypto.frameSeal(VexFrame.PAD_FIXED, 1024, key.view(), aad.view(), msgA.view(), wireA.view());
+        self.check(wroteA == needA, "VexFrame fixed seal wrote exact wireSize");
+        array<u8> outA = Array(128);
+        i64 decLen = DarkVaultCrypto.frameOpen(key.view(), aad.view(), wireA.view(), outA.view());
+        self.check(decLen == (i64) msgA.len && msgA.len <= outA.len && Sha256.constantTimeEquals(outA.view()[0, msgA.len], msgA.view()), "VexFrame fixed open round-trip matches");
+        if (wireA.len > 25) {
+            wireA[25] = wireA[25] ^ 1;
+            self.check(VexFrame.open(key.view(), aad.view(), wireA.view(), outA.view()) == -1, "VexFrame rejects tampered wire bytes");
+        }
+        array<u8> big = Array(2000);
+        for (bytes i : [0, 2000]) big[i] = (u8) (i & 255);
+        bytes needP = VexFrame.wireSize(VexFrame.PAD_PADME, 64, big.len);
+        array<u8> wireP = Array(needP);
+        bytes wroteP = VexFrame.seal(VexFrame.PAD_PADME, 64, key.view(), aad.view(), big.view(), wireP.view());
+        array<u8> outP = Array(2000);
+        i64 decP = VexFrame.open(key.view(), aad.view(), wireP.view(), outP.view());
+        self.check(wroteP == needP && decP == 2000 && Sha256.constantTimeEquals(outP.view(), big.view()), "VexFrame Padme round-trip matches");
+    }
+
+    /**
+     * Verifies `VexKeyslotTable` multi-slot wrap/unlock, `N >= 1` revoke invariant, HKDF, and binary encode/decode.
+     *
+     * @param self test runner
+     */
+    private fn testKeyslots(self) {
+        VexKeyslotTable table = VexKeyslotTable();
+        array<u8> master = Array(32);
+        array<u8> devKey1 = Array(32);
+        array<u8> hwKey2 = Array(32);
+        (fn) SecureRandom.fillBytes(devKey1.view());
+        (fn) SecureRandom.fillBytes(hwKey2.view());
+        u32 s1 = table.init(master.view(), VexKeyslotTable.KIND_DEVICE_ENCLAVE, devKey1.view());
+        self.check(s1 == 1 && table.getActiveCount() == 1, "Keyslot init creates slot 1");
+        self.check(!table.revoke(s1), "Keyslot refuses revoking last active slot (N >= 1)");
+        u32 s2 = table.enroll(master.view(), VexKeyslotTable.KIND_HARDWARE_TOKEN, hwKey2.view());
+        self.check(s2 == 2 && table.getActiveCount() == 2, "Keyslot enroll adds slot 2");
+        array<u8> unlocked = Array(32);
+        self.check(table.unlock(s2, hwKey2.view(), unlocked.view()) && Sha256.constantTimeEquals(unlocked.view(), master.view()), "Keyslot unlocks from slot 2");
+        self.check(!table.unlock(s2, devKey1.view(), unlocked.view()), "Keyslot rejects wrong wrapping key");
+        array<u8> encoded = Array(VexKeyslotTable.ENCODED_MAX);
+        bytes encLen = table.encode(encoded.view());
+        self.check(encLen == 12 + 2 * 82, "Keyslot encode writes exact 176B header");
+        VexKeyslotTable decoded = VexKeyslotTable();
+        self.check(encLen <= encoded.len && decoded.decode(encoded.view()[0, encLen]) && decoded.getActiveCount() == 2, "Keyslot decode restores 2 slots");
+        self.check(decoded.unlock(s1, devKey1.view(), unlocked.view()) && Sha256.constantTimeEquals(unlocked.view(), master.view()), "Decoded keyslot unlocks slot 1");
+        self.check(decoded.revoke(s1) && decoded.getActiveCount() == 1, "Keyslot revokes slot 1 when 2 active");
+        self.check(!decoded.revoke(s2), "Keyslot refuses revoking remaining slot 2");
+        array<u8> subWire = Array(32);
+        array<u8> subDb = Array(32);
+        array<u8> lbl1 = DarkVaultCryptoTest.strBytes("vex.wire.v1");
+        array<u8> lbl2 = DarkVaultCryptoTest.strBytes("vex.darkbase.v1");
+        self.check(
+            VexKeyslotTable.deriveKey(master.view(), lbl1.view(), subWire.view()) &&
+            VexKeyslotTable.deriveKey(master.view(), lbl2.view(), subDb.view()) &&
+            !Sha256.constantTimeEquals(subWire.view(), subDb.view()),
+            "Keyslot HKDF derives distinct domain subkeys"
+        );
+    }
+
+    /**
+     * Verifies `VexOtp` rolling BLAKE2b replay floor and `VexBurnBook` single-use consumption.
+     *
+     * @param self test runner
+     */
+    private fn testOtpAndBurnBook(self) {
+        VexOtp otp = VexOtp();
+        self.check(otp.init(8, 30) && otp.getDigits() == 8, "VexOtp init succeeds");
+        u32 c100 = otp.codeAt(100);
+        u32 c101 = otp.codeAt(101);
+        self.check(otp.verify(100, 1, c100), "VexOtp accepts fresh step 100");
+        self.check(!otp.verify(100, 1, c100), "VexOtp rejects replayed step 100");
+        self.check(otp.verify(101, 1, c101) && otp.getLastAcceptedStep() == 101, "VexOtp advances replay floor to 101");
+        otp.wipe();
+        VexBurnBook book = VexBurnBook();
+        self.check(book.init(4) && book.getRemainingCount() == 4, "VexBurnBook generates 4 keys");
+        array<u8> k2 = Array(32);
+        self.check(book.keyAt(2, k2.view()), "VexBurnBook reads unburned key 2");
+        self.check(book.consume(k2.view()) == 2 && book.getRemainingCount() == 3, "VexBurnBook consumes key 2 once");
+        self.check(book.consume(k2.view()) == -1, "VexBurnBook rejects burned key 2");
+        self.check(!book.keyAt(2, k2.view()), "VexBurnBook refuses keyAt on burned slot");
+        book.wipe();
+    }
+
+    /**
+     * Verifies `EntropyHarvest` fast and heavy Argon2id modes produce distinct non-zero keys.
+     *
+     * @param self test runner
+     */
+    private fn testEntropyHarvest(self) {
+        array<u8> dom = DarkVaultCryptoTest.strBytes("darkvault.test.v1");
+        array<u8> seas = DarkVaultCryptoTest.strBytes("user-seasoning");
+        array<u8> k1 = Array(32);
+        array<u8> k2 = Array(32);
+        array<u8> kHeavy = Array(32);
+        self.check(DarkVaultCrypto.harvestKeyFast(16, dom.view(), seas.view(), k1.view()), "EntropyHarvest fast #1 succeeds");
+        self.check(EntropyHarvest.deriveFast(16, dom.view(), seas.view(), k2.view()), "EntropyHarvest fast #2 succeeds");
+        self.check(!Sha256.constantTimeEquals(k1.view(), k2.view()), "EntropyHarvest produces distinct keys");
+        self.check(EntropyHarvest.deriveHeavy(8, 32, 2, 1, dom.view(), seas.view(), kHeavy.view()), "EntropyHarvest heavy Argon2id succeeds");
+        self.check(!Sha256.constantTimeEquals(k1.view(), kHeavy.view()), "EntropyHarvest heavy key differs from fast key");
+    }
+
+    /**
+     * Runs all NIST, RFC, and darkvault checks and returns 0 on full pass.
+     *
+     * @return 0 on pass, 1 on failure
+     */
+    i32 main() {
+        DarkVaultCryptoTest t = DarkVaultCryptoTest();
+        t.testAuditFlags();
+        t.testSha256();
+        t.testBlake2b();
+        t.testHkdf();
+        t.testArgon2id();
+        t.testAead();
+        t.testX25519();
+        t.testEd25519();
+        t.testVexFrame();
+        t.testKeyslots();
+        t.testOtpAndBurnBook();
+        t.testEntropyHarvest();
+        Console.println(String.concatenate("DarkVaultCryptoTest: ", String.parse(t.passed), " passed, ", String.parse(t.failed), " failed"));
+        return t.failed == 0 ? 0 : 1;
+    }
+}
