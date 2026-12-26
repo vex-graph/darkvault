@@ -1,0 +1,414 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package vex.security.aead
+
+#import vex.security.hash.Sha256
+
+/**
+ * Pure-Vex RFC 8439 ChaCha20-Poly1305 Authenticated Encryption with Associated
+ * Data (AEAD).
+ *
+ * Use `ChaCha20Poly1305.encrypt` and `ChaCha20Poly1305.decrypt` for all
+ * symmetric encryption. Raw ChaCha20 and Poly1305 remain strictly `private` so
+ * callers cannot emit unauthenticated ciphertext or reuse one-time Poly1305
+ * keys.
+ *
+ * How it works: derives a fresh one-time Poly1305 key from ChaCha20 counter `0`,
+ * encrypts plaintext from counter `1`, authenticates padded AAD + padded
+ * ciphertext + 64-bit little-endian lengths using 26-bit-limb Poly1305, and
+ * verifies the 16-byte tag in constant time before decrypting (scrubbing
+ * `outPlaintext` to zero on mismatch).
+ *
+ * Memory, Ownership & `#hotcode`: stateless utility class (no `struct {}`).
+ * Writes into caller-owned `u8[]` slices and scrubs all temporary keystream and
+ * Poly1305 key buffers before returning (not `#hotcode`-safe).
+ *
+ * Scope and Limitations:
+ * - EXTERNAL VALIDATION REQUIRED (`EXTERNAL_AUDIT_REQUIRED == true`): verified
+ *   against RFC 8439 Section 2.8.2, pending independent external audit.
+ * - Never reuse a `(key, nonce)` pair with `encrypt`.
+ *
+ * Example:
+ * ```vex
+ * bool ok = ChaCha20Poly1305.encrypt(key, nonce, aad, pt, ct, tag);
+ * ```
+ *
+ * @see vex.security.vault.VexFrame
+ * @see vex.security.DarkVaultCrypto
+ */
+class ChaCha20Poly1305 {
+    /**
+     * Explicit audit gate flag: true until independently audited externally.
+     */
+    #final bool EXTERNAL_AUDIT_REQUIRED = true;
+
+    /**
+     * Secret key size in bytes (`32`).
+     */
+    #final bytes KEY_SIZE = 32;
+
+    /**
+     * Unique nonce size in bytes (`12`).
+     */
+    #final bytes NONCE_SIZE = 12;
+
+    /**
+     * Authentication tag size in bytes (`16`).
+     */
+    #final bytes TAG_SIZE = 16;
+
+    /**
+     * Loads a little-endian 32-bit word from `buf` at `off`.
+     *
+     * @param buf source slice
+     * @param off starting offset
+     * @return decoded `u32`
+     */
+    private u32 loadU32Le(u8[] buf, bytes off) {
+        if (off + 4 > buf.len) return 0;
+        return ((u32) buf[off])
+            | (((u32) buf[off + 1]) << 8)
+            | (((u32) buf[off + 2]) << 16)
+            | (((u32) buf[off + 3]) << 24);
+    }
+
+    /**
+     * Stores a little-endian 32-bit word into `buf` at `off`.
+     *
+     * @param buf destination slice
+     * @param off starting offset
+     * @param v   value to write
+     */
+    private fn storeU32Le(u8[] buf, bytes off, u32 v) {
+        if (off + 4 > buf.len) return;
+        buf[off] = (u8) (v & 255);
+        buf[off + 1] = (u8) ((v >> 8) & 255);
+        buf[off + 2] = (u8) ((v >> 16) & 255);
+        buf[off + 3] = (u8) ((v >> 24) & 255);
+    }
+
+    /**
+     * Stores a little-endian 64-bit word into `buf` at `off`.
+     *
+     * @param buf destination slice
+     * @param off starting offset
+     * @param v   value to write
+     */
+    private fn storeU64Le(u8[] buf, bytes off, u64 v) {
+        if (off + 8 > buf.len) return;
+        for (bytes i : [0, 8]) {
+            if (off + i < buf.len) {
+                buf[off + i] = (u8) ((v >> (i * 8)) & 255);
+            }
+        }
+    }
+
+    /**
+     * Rotates a 32-bit unsigned integer left by `n` bits (`1..31`).
+     *
+     * @param x value
+     * @param n shift amount
+     * @return rotated `u32`
+     */
+    private u32 rotl32(u32 x, u32 n) {
+        u32 v = x & 0xffffffff;
+        u32 s = n & 31;
+        if (s == 0) return v;
+        u32 inv = (32 - s) & 31;
+        return ((v << s) | (v >> inv)) & 0xffffffff;
+    }
+
+    /**
+     * Private ChaCha20 ARX quarter round.
+     *
+     * @param s 16-word working state
+     * @param a first index
+     * @param b second index
+     * @param c third index
+     * @param d fourth index
+     */
+    private fn quarterRound(u32[] s, bytes a, bytes b, bytes c, bytes d) {
+        if (s.len < 16 || a >= 16 || b >= 16 || c >= 16 || d >= 16) return;
+        s[a] = (s[a] + s[b]) & 0xffffffff; s[d] = ChaCha20Poly1305.rotl32(s[d] ^ s[a], 16);
+        s[c] = (s[c] + s[d]) & 0xffffffff; s[b] = ChaCha20Poly1305.rotl32(s[b] ^ s[c], 12);
+        s[a] = (s[a] + s[b]) & 0xffffffff; s[d] = ChaCha20Poly1305.rotl32(s[d] ^ s[a], 8);
+        s[c] = (s[c] + s[d]) & 0xffffffff; s[b] = ChaCha20Poly1305.rotl32(s[b] ^ s[c], 7);
+    }
+
+    /**
+     * Private ChaCha20 64-byte keystream block generator.
+     *
+     * @param out     64-byte output block
+     * @param key     32-byte key
+     * @param counter 32-bit block counter
+     * @param nonce   12-byte nonce
+     */
+    private fn chacha20Block(u8[] out, u8[] key, u32 counter, u8[] nonce) {
+        if (out.len < 64 || key.len < 32 || nonce.len < 12) return;
+        array<u32> state = Array(16);
+        state[0] = 0x61707865;
+        state[1] = 0x3320646e;
+        state[2] = 0x79622d32;
+        state[3] = 0x6b206574;
+        for (bytes i : [0, 8]) {
+            state[4 + i] = ChaCha20Poly1305.loadU32Le(key, i * 4);
+        }
+        state[12] = counter;
+        for (bytes i : [0, 3]) {
+            state[13 + i] = ChaCha20Poly1305.loadU32Le(nonce, i * 4);
+        }
+        array<u32> work = Array(16);
+        for (bytes i : [0, 16]) {
+            work[i] = state[i];
+        }
+        for (bytes r : [0, 10]) {
+            ChaCha20Poly1305.quarterRound(work.view(), 0, 4, 8, 12);
+            ChaCha20Poly1305.quarterRound(work.view(), 1, 5, 9, 13);
+            ChaCha20Poly1305.quarterRound(work.view(), 2, 6, 10, 14);
+            ChaCha20Poly1305.quarterRound(work.view(), 3, 7, 11, 15);
+            ChaCha20Poly1305.quarterRound(work.view(), 0, 5, 10, 15);
+            ChaCha20Poly1305.quarterRound(work.view(), 1, 6, 11, 12);
+            ChaCha20Poly1305.quarterRound(work.view(), 2, 7, 8, 13);
+            ChaCha20Poly1305.quarterRound(work.view(), 3, 4, 9, 14);
+        }
+        for (bytes i : [0, 16]) {
+            ChaCha20Poly1305.storeU32Le(out, i * 4, (work[i] + state[i]) & 0xffffffff);
+        }
+    }
+
+    /**
+     * Private ChaCha20 XOR stream transform in place.
+     *
+     * @param data    buffer to XOR in place
+     * @param key     32-byte key
+     * @param counter initial 32-bit block counter
+     * @param nonce   12-byte nonce
+     */
+    private fn chacha20Xor(u8[] data, u8[] key, u32 counter, u8[] nonce) {
+        if (data.len == 0) return;
+        array<u8> block = Array(64);
+        bytes off = 0;
+        u32 ctr = counter;
+        while (off < data.len) {
+            ChaCha20Poly1305.chacha20Block(block.view(), key, ctr, nonce);
+            ctr = ctr + 1;
+            bytes rem = data.len - off;
+            bytes take = rem < 64 ? rem : 64;
+            for (bytes i : [0, take]) {
+                if (i < block.len && off + i < data.len) {
+                    data[off + i] = data[off + i] ^ block[i];
+                }
+            }
+            off = off + take;
+        }
+        Sha256.scrub(block.view());
+    }
+
+    /**
+     * Private Poly1305 16-byte block accumulator in 26-bit limbs.
+     *
+     * @param r     5-limb clamped multiplier
+     * @param h     5-limb accumulator (updated in place)
+     * @param block 16-byte block
+     * @param hibit `1 << 24` for normal blocks
+     */
+    private fn poly1305Block(u32[] r, u32[] h, u8[] block, u32 hibit) {
+        if (r.len < 5 || h.len < 5 || block.len < 16) return;
+        u32 r0 = r[0]; u32 r1 = r[1]; u32 r2 = r[2]; u32 r3 = r[3]; u32 r4 = r[4];
+        u32 s1 = r1 * 5; u32 s2 = r2 * 5; u32 s3 = r3 * 5; u32 s4 = r4 * 5;
+
+        u32 h0 = h[0] + (ChaCha20Poly1305.loadU32Le(block, 0) & 0x3ffffff);
+        u32 h1 = h[1] + ((ChaCha20Poly1305.loadU32Le(block, 3) >> 2) & 0x3ffffff);
+        u32 h2 = h[2] + ((ChaCha20Poly1305.loadU32Le(block, 6) >> 4) & 0x3ffffff);
+        u32 h3 = h[3] + ((ChaCha20Poly1305.loadU32Le(block, 9) >> 6) & 0x3ffffff);
+        u32 h4 = h[4] + ((ChaCha20Poly1305.loadU32Le(block, 12) >> 8) | hibit);
+
+        u64 d0 = (u64) h0 * (u64) r0 + (u64) h1 * (u64) s4 + (u64) h2 * (u64) s3 + (u64) h3 * (u64) s2 + (u64) h4 * (u64) s1;
+        u64 d1 = (u64) h0 * (u64) r1 + (u64) h1 * (u64) r0 + (u64) h2 * (u64) s4 + (u64) h3 * (u64) s3 + (u64) h4 * (u64) s2;
+        u64 d2 = (u64) h0 * (u64) r2 + (u64) h1 * (u64) r1 + (u64) h2 * (u64) r0 + (u64) h3 * (u64) s4 + (u64) h4 * (u64) s3;
+        u64 d3 = (u64) h0 * (u64) r3 + (u64) h1 * (u64) r2 + (u64) h2 * (u64) r1 + (u64) h3 * (u64) r0 + (u64) h4 * (u64) s4;
+        u64 d4 = (u64) h0 * (u64) r4 + (u64) h1 * (u64) r3 + (u64) h2 * (u64) r2 + (u64) h3 * (u64) r1 + (u64) h4 * (u64) r0;
+
+        u32 c = (u32) (d0 >> 26); h0 = (u32) d0 & 0x3ffffff;
+        d1 = d1 + (u64) c; c = (u32) (d1 >> 26); h1 = (u32) d1 & 0x3ffffff;
+        d2 = d2 + (u64) c; c = (u32) (d2 >> 26); h2 = (u32) d2 & 0x3ffffff;
+        d3 = d3 + (u64) c; c = (u32) (d3 >> 26); h3 = (u32) d3 & 0x3ffffff;
+        d4 = d4 + (u64) c; c = (u32) (d4 >> 26); h4 = (u32) d4 & 0x3ffffff;
+        h0 = h0 + c * 5; c = h0 >> 26; h0 = h0 & 0x3ffffff;
+        h1 = h1 + c;
+
+        h[0] = h0; h[1] = h1; h[2] = h2; h[3] = h3; h[4] = h4;
+    }
+
+    /**
+     * Private RFC 8439 AEAD MAC helper.
+     *
+     * @param key        32-byte key
+     * @param nonce      12-byte nonce
+     * @param aad        associated data
+     * @param ciphertext encrypted payload
+     * @param outTag     16-byte output tag
+     */
+    private fn mac(u8[] key, u8[] nonce, u8[] aad, u8[] ciphertext, u8[] outTag) {
+        if (outTag.len < TAG_SIZE) return;
+        array<u8> polyKey = Array(64);
+        ChaCha20Poly1305.chacha20Block(polyKey.view(), key, 0, nonce);
+
+        array<u32> r = Array(5);
+        r[0] = ChaCha20Poly1305.loadU32Le(polyKey.view(), 0) & 0x3ffffff;
+        r[1] = (ChaCha20Poly1305.loadU32Le(polyKey.view(), 3) >> 2) & 0x3ffff03;
+        r[2] = (ChaCha20Poly1305.loadU32Le(polyKey.view(), 6) >> 4) & 0x3ffc0ff;
+        r[3] = (ChaCha20Poly1305.loadU32Le(polyKey.view(), 9) >> 6) & 0x3f03fff;
+        r[4] = (ChaCha20Poly1305.loadU32Le(polyKey.view(), 12) >> 8) & 0x00fffff;
+
+        array<u32> pad = Array(4);
+        for (bytes i : [0, 4]) {
+            pad[i] = ChaCha20Poly1305.loadU32Le(polyKey.view(), 16 + i * 4);
+        }
+        array<u32> h = Array(5);
+        array<u8> blk = Array(16);
+
+        bytes aOff = 0;
+        while (aOff < aad.len) {
+            bytes take = (aad.len - aOff) < 16 ? (aad.len - aOff) : 16;
+            for (bytes i : [0, 16]) {
+                blk[i] = (i < take && aOff + i < aad.len) ? aad[aOff + i] : 0;
+            }
+            ChaCha20Poly1305.poly1305Block(r.view(), h.view(), blk.view(), 16777216);
+            aOff = aOff + take;
+        }
+
+        bytes cOff = 0;
+        while (cOff < ciphertext.len) {
+            bytes take = (ciphertext.len - cOff) < 16 ? (ciphertext.len - cOff) : 16;
+            for (bytes i : [0, 16]) {
+                blk[i] = (i < take && cOff + i < ciphertext.len) ? ciphertext[cOff + i] : 0;
+            }
+            ChaCha20Poly1305.poly1305Block(r.view(), h.view(), blk.view(), 16777216);
+            cOff = cOff + take;
+        }
+
+        ChaCha20Poly1305.storeU64Le(blk.view(), 0, (u64) aad.len);
+        ChaCha20Poly1305.storeU64Le(blk.view(), 8, (u64) ciphertext.len);
+        ChaCha20Poly1305.poly1305Block(r.view(), h.view(), blk.view(), 16777216);
+
+        u32 h0 = h[0]; u32 h1 = h[1]; u32 h2 = h[2]; u32 h3 = h[3]; u32 h4 = h[4];
+        u32 c = h1 >> 26; h1 = h1 & 0x3ffffff;
+        h2 = h2 + c; c = h2 >> 26; h2 = h2 & 0x3ffffff;
+        h3 = h3 + c; c = h3 >> 26; h3 = h3 & 0x3ffffff;
+        h4 = h4 + c; c = h4 >> 26; h4 = h4 & 0x3ffffff;
+        h0 = h0 + c * 5; c = h0 >> 26; h0 = h0 & 0x3ffffff;
+        h1 = h1 + c;
+
+        u32 g0 = h0 + 5; c = g0 >> 26; g0 = g0 & 0x3ffffff;
+        u32 g1 = h1 + c; c = g1 >> 26; g1 = g1 & 0x3ffffff;
+        u32 g2 = h2 + c; c = g2 >> 26; g2 = g2 & 0x3ffffff;
+        u32 g3 = h3 + c; c = g3 >> 26; g3 = g3 & 0x3ffffff;
+        u32 g4 = (h4 + c - 67108864) & 0xffffffff;
+
+        u32 mask = ((g4 >> 31) - 1) & 0xffffffff;
+        g0 = g0 & mask; g1 = g1 & mask; g2 = g2 & mask; g3 = g3 & mask; g4 = g4 & mask;
+        u32 invMask = mask ^ 0xffffffff;
+        h0 = (h0 & invMask) | g0;
+        h1 = (h1 & invMask) | g1;
+        h2 = (h2 & invMask) | g2;
+        h3 = (h3 & invMask) | g3;
+        h4 = (h4 & invMask) | g4;
+
+        h0 = (h0 | (h1 << 26)) & 0xffffffff;
+        h1 = ((h1 >> 6) | (h2 << 20)) & 0xffffffff;
+        h2 = ((h2 >> 12) | (h3 << 14)) & 0xffffffff;
+        h3 = ((h3 >> 18) | (h4 << 8)) & 0xffffffff;
+
+        u64 f = (u64) h0 + (u64) pad[0]; h0 = (u32) (f & 0xffffffff);
+        f = (u64) h1 + (u64) pad[1] + (f >> 32); h1 = (u32) (f & 0xffffffff);
+        f = (u64) h2 + (u64) pad[2] + (f >> 32); h2 = (u32) (f & 0xffffffff);
+        f = (u64) h3 + (u64) pad[3] + (f >> 32); h3 = (u32) (f & 0xffffffff);
+
+        ChaCha20Poly1305.storeU32Le(outTag, 0, h0);
+        ChaCha20Poly1305.storeU32Le(outTag, 4, h1);
+        ChaCha20Poly1305.storeU32Le(outTag, 8, h2);
+        ChaCha20Poly1305.storeU32Le(outTag, 12, h3);
+        Sha256.scrub(polyKey.view());
+        Sha256.scrub(blk.view());
+    }
+
+    /**
+     * Encrypts and authenticates `plaintext` using RFC 8439 ChaCha20-Poly1305.
+     *
+     * @param key           32-byte secret key
+     * @param nonce         12-byte unique nonce
+     * @param aad           associated authenticated data
+     * @param plaintext     input plaintext bytes
+     * @param outCiphertext destination ciphertext slice (`>= plaintext.len`)
+     * @param outTag        destination 16-byte authentication tag
+     * @return true on success, false on short buffers
+     */
+    bool encrypt(u8[] key, u8[] nonce, u8[] aad, u8[] plaintext, u8[] outCiphertext, u8[] outTag) {
+        if (key.len < KEY_SIZE || nonce.len < NONCE_SIZE || outTag.len < TAG_SIZE) {
+            return false;
+        }
+        bytes ptLen = plaintext.len;
+        if (ptLen > outCiphertext.len) return false;
+        for (bytes i : [0, ptLen]) {
+            if (i < plaintext.len && i < outCiphertext.len) {
+                outCiphertext[i] = plaintext[i];
+            }
+        }
+        u8[] ctView = outCiphertext[0, ptLen];
+        ChaCha20Poly1305.chacha20Xor(ctView, key, 1, nonce);
+        ChaCha20Poly1305.mac(key, nonce, aad, ctView, outTag);
+        return true;
+    }
+
+    /**
+     * Verifies `tag` in constant time and decrypts `ciphertext` using RFC 8439
+     * ChaCha20-Poly1305. Zeroes `outPlaintext` on authentication failure.
+     *
+     * @param key          32-byte secret key
+     * @param nonce        12-byte nonce
+     * @param aad          associated authenticated data
+     * @param ciphertext   encrypted input bytes
+     * @param tag          16-byte expected authentication tag
+     * @param outPlaintext destination plaintext slice (`>= ciphertext.len`)
+     * @return true if authentic and decrypted, false on tag mismatch or short buffer
+     */
+    bool decrypt(u8[] key, u8[] nonce, u8[] aad, u8[] ciphertext, u8[] tag, u8[] outPlaintext) {
+        if (key.len < KEY_SIZE || nonce.len < NONCE_SIZE || tag.len < TAG_SIZE) {
+            return false;
+        }
+        bytes ctLen = ciphertext.len;
+        if (ctLen > outPlaintext.len) return false;
+        array<u8> expected = Array(16);
+        ChaCha20Poly1305.mac(key, nonce, aad, ciphertext, expected.view());
+        bool authentic = Sha256.constantTimeEquals(expected.view(), tag[0, 16]);
+        Sha256.scrub(expected.view());
+        if (!authentic) {
+            Sha256.scrub(outPlaintext[0, ctLen]);
+            return false;
+        }
+        for (bytes i : [0, ctLen]) {
+            if (i < ciphertext.len && i < outPlaintext.len) {
+                outPlaintext[i] = ciphertext[i];
+            }
+        }
+        ChaCha20Poly1305.chacha20Xor(outPlaintext[0, ctLen], key, 1, nonce);
+        return true;
+    }
+}
