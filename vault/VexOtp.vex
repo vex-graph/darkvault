@@ -1,0 +1,242 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package vex.security.vault
+
+#import vex.security.hash.Blake2b
+#import vex.security.hash.Sha256
+#import vex.security.random.SecureRandom
+
+/**
+ * Pure-Vex on-device BLAKE2b rolling OTP with monotonic replay protection.
+ *
+ * Replaces legacy SHA-1 TOTP with keyed BLAKE2b-256 over domain prefix
+ * `"darkvault.otp.rolling.v1"` and an 8-byte big-endian step counter, while
+ * tracking `lastAcceptedStep` so replayed codes at or below the floor are
+ * always rejected.
+ *
+ * How it works: stores a 32-byte device-resident secret in `struct {}`,
+ * computes `BLAKE2b-256(key=secret, "darkvault.otp.rolling.v1" || be64(step))`,
+ * dynamically truncates 31 bits at `mac[31] & 0x0f`, reduces modulo `10^digits`,
+ * and advances `lastAcceptedStep` on successful `verify`.
+ *
+ * Memory, Ownership & `#hotcode`: owns a 32-byte secret array in the active
+ * arena; call `wipe()` to scrub secret bytes to zero when done (not `#hotcode`-safe).
+ *
+ * Scope and Limitations:
+ * - EXTERNAL VALIDATION REQUIRED (`EXTERNAL_AUDIT_REQUIRED == true`): protocol-
+ *   compatible with C23 `darkvault/custom/vex_otp.c`, pending external audit.
+ * - Digit width must lie in `[6, 9]` (default `8`).
+ *
+ * Example:
+ * ```vex
+ * VexOtp otp = VexOtp();
+ * bool ok = otp.init(8, 30);
+ * u32 code = otp.codeAt(1000);
+ * ```
+ *
+ * @see vex.security.vault.VexBurnBook
+ * @see vex.security.hash.Blake2b
+ * @see vex.security.DarkVaultCrypto
+ */
+class VexOtp {
+    /**
+     * Explicit audit gate flag: true until independently audited externally.
+     */
+    #final bool EXTERNAL_AUDIT_REQUIRED = true;
+
+    #final bytes SECRET_SIZE = 32;
+    #final u32 DEFAULT_DIGITS = 8;
+    #final u32 MIN_DIGITS = 6;
+    #final u32 MAX_DIGITS = 9;
+    #final u32 DEFAULT_STEP_SEC = 30;
+
+    struct {
+        array<u8> secret,
+        u64 lastAcceptedStep,
+        bool hasAccepted,
+        u32 digits,
+        u32 stepSeconds
+    }
+
+    /**
+     * Constructs an uninitialized `VexOtp` instance.
+     */
+    construct() {
+        self.secret = Array(SECRET_SIZE);
+        self.lastAcceptedStep = 0;
+        self.hasAccepted = false;
+        self.digits = 0;
+        self.stepSeconds = 0;
+    }
+
+    /**
+     * Computes `10^digits` for `digits` in `[6, 9]`.
+     *
+     * @param digits decimal code width
+     * @return decimal modulus
+     */
+    private u32 powerTen(u32 digits) {
+        u32 mod = 1;
+        for (u32 i : [0, digits]) {
+            mod = mod * 10;
+        }
+        return mod;
+    }
+
+    /**
+     * Initializes this rolling OTP with a fresh 32-byte `SecureRandom` secret.
+     *
+     * @param self        rolling OTP state
+     * @param digits      decimal width in `[6, 9]` (`0` uses default `8`)
+     * @param stepSeconds step duration in seconds (`0` uses default `30`)
+     * @return `true` on success, `false` on invalid params or CSPRNG failure
+     */
+    bool init(self, u32 digits, u32 stepSeconds) {
+        array<u8> fresh = Array(SECRET_SIZE);
+        if (!SecureRandom.fillBytes(fresh.view())) return false;
+        bool ok = self.initWithSecret(fresh.view(), digits, stepSeconds);
+        Sha256.scrub(fresh.view());
+        return ok;
+    }
+
+    /**
+     * Initializes this rolling OTP from an explicit 32-byte device secret.
+     *
+     * @param self        rolling OTP state
+     * @param secretBytes 32-byte secret key
+     * @param digits      decimal width in `[6, 9]` (`0` uses default `8`)
+     * @param stepSeconds step duration in seconds (`0` uses default `30`)
+     * @return `true` on success, `false` on invalid params
+     */
+    bool initWithSecret(self, u8[] secretBytes, u32 digits, u32 stepSeconds) {
+        if (secretBytes.len < SECRET_SIZE) return false;
+        u32 d = digits == 0 ? DEFAULT_DIGITS : digits;
+        u32 s = stepSeconds == 0 ? DEFAULT_STEP_SEC : stepSeconds;
+        if (d < MIN_DIGITS || d > MAX_DIGITS) return false;
+        for (bytes i : [0, SECRET_SIZE]) {
+            self.secret[i] = secretBytes[i];
+        }
+        self.lastAcceptedStep = 0;
+        self.hasAccepted = false;
+        self.digits = d;
+        self.stepSeconds = s;
+        return true;
+    }
+
+    /**
+     * Computes the keyed BLAKE2b rolling approval code for `step`.
+     *
+     * @param self rolling OTP state
+     * @param step monotonic counter or `unixTime / stepSeconds`
+     * @return decimal code modulo `10^digits`, or `0` if uninitialized
+     */
+    u32 codeAt(self, u64 step) {
+        if (self.digits < MIN_DIGITS || self.digits > MAX_DIGITS) return 0;
+        array<u8> msg = Array(32);
+        msg[0] = 100; msg[1] = 97; msg[2] = 114; msg[3] = 107;
+        msg[4] = 118; msg[5] = 97; msg[6] = 117; msg[7] = 108;
+        msg[8] = 116; msg[9] = 46; msg[10] = 111; msg[11] = 116;
+        msg[12] = 112; msg[13] = 46; msg[14] = 114; msg[15] = 111;
+        msg[16] = 108; msg[17] = 108; msg[18] = 105; msg[19] = 110;
+        msg[20] = 103; msg[21] = 46; msg[22] = 118; msg[23] = 49;
+        msg[24] = (u8) ((step >> 56) & 255);
+        msg[25] = (u8) ((step >> 48) & 255);
+        msg[26] = (u8) ((step >> 40) & 255);
+        msg[27] = (u8) ((step >> 32) & 255);
+        msg[28] = (u8) ((step >> 24) & 255);
+        msg[29] = (u8) ((step >> 16) & 255);
+        msg[30] = (u8) ((step >> 8) & 255);
+        msg[31] = (u8) (step & 255);
+        array<u8> mac = Array(32);
+        if (!Blake2b.keyed(self.secret.view(), msg.view(), 32, mac.view())) return 0;
+        bytes offset = (bytes) (mac[31] & 15);
+        u32 bin = ((((u32) mac[offset]) & 127) << 24)
+            | (((u32) mac[offset + 1]) << 16)
+            | (((u32) mac[offset + 2]) << 8)
+            | ((u32) mac[offset + 3]);
+        Sha256.scrub(mac.view());
+        u32 mod = VexOtp.powerTen(self.digits);
+        if (mod == 0) return 0;
+        return (bin & 0xffffffff) % mod;
+    }
+
+    /**
+     * Verifies `code` within `[currentStep - windowSteps, currentStep + windowSteps]`.
+     *
+     * Rejects any step `<= lastAcceptedStep` and advances the replay floor on match.
+     *
+     * @param self        rolling OTP state
+     * @param currentStep current time step
+     * @param windowSteps allowed clock-skew steps on each side
+     * @param code        candidate decimal code
+     * @return `true` if valid and unplayed, `false` otherwise
+     */
+    bool verify(self, u64 currentStep, u32 windowSteps, u32 code) {
+        u64 w = (u64) windowSteps;
+        u64 startStep = 0;
+        if (currentStep > w) startStep = currentStep - w;
+        u64 endStep = currentStep + w;
+        bool matched = false;
+        u64 matchedStep = 0;
+        u64 step = startStep;
+        while (step <= endStep) {
+            if (!self.hasAccepted || step > self.lastAcceptedStep) {
+                u32 expected = self.codeAt(step);
+                if (((expected ^ code) & 0xffffffff) == 0 && !matched) {
+                    matched = true;
+                    matchedStep = step;
+                }
+            }
+            step = step + 1;
+        }
+        if (!matched) return false;
+        self.lastAcceptedStep = matchedStep;
+        self.hasAccepted = true;
+        return true;
+    }
+
+    /**
+     * Scrubs the in-memory secret bytes to zero.
+     *
+     * @param self rolling OTP state
+     */
+    fn wipe(self) {
+        Sha256.scrub(self.secret.view());
+    }
+
+    /**
+     * Returns the configured decimal digit width (`6..9`).
+     *
+     * @param self rolling OTP state
+     * @return digit count
+     */
+    u32 getDigits(self) {
+        return self.digits;
+    }
+
+    /**
+     * Returns the highest accepted step counter.
+     *
+     * @param self rolling OTP state
+     * @return replay floor counter
+     */
+    u64 getLastAcceptedStep(self) {
+        return self.lastAcceptedStep;
+    }
+}
