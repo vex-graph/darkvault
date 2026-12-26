@@ -1,0 +1,267 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package vex.security.hash
+
+/**
+ * Pure-Vex NIST FIPS 180-4 SHA-256 hash and constant-time comparison utility.
+ *
+ * Use `Sha256.digest` for 32-byte cryptographic hashes and
+ * `Sha256.constantTimeEquals` for side-channel-resistant MAC/digest comparison.
+ *
+ * How it works: implements the standard 64-round Merkle-Damgard SHA-256
+ * compression function directly in Vex with explicit 32-bit word masking and
+ * scrubs internal padding buffers before returning.
+ *
+ * Memory, Ownership & `#hotcode`: stateless utility class (no `struct {}`).
+ * `constantTimeEquals` and `scrub` are `#hotcode`-safe with zero allocations;
+ * `digest` allocates small bounded working arrays in the active arena.
+ *
+ * Scope and Limitations:
+ * - EXTERNAL VALIDATION REQUIRED (`EXTERNAL_AUDIT_REQUIRED == true`): verified
+ *   against NIST FIPS 180-4 vectors, pending independent external audit.
+ *
+ * Example:
+ * ```vex
+ * array<u8> msg = Array(3);
+ * array<u8> out = Array(Sha256.DIGEST_SIZE);
+ * bool ok = Sha256.digest(msg.view(), out.view());
+ * ```
+ *
+ * @see vex.security.hash.Blake2b
+ * @see vex.security.kdf.Hkdf
+ * @see vex.security.DarkVaultCrypto
+ */
+class Sha256 {
+    /**
+     * Explicit audit gate flag: true until independently audited externally.
+     */
+    #final bool EXTERNAL_AUDIT_REQUIRED = true;
+
+    /**
+     * SHA-256 digest length in bytes (`32`).
+     */
+    #final bytes DIGEST_SIZE = 32;
+
+    /**
+     * SHA-256 input block length in bytes (`64`).
+     */
+    #final bytes BLOCK_SIZE = 64;
+
+    /**
+     * Compares two byte slices of equal length in constant time.
+     *
+     * @param a first byte slice
+     * @param b second byte slice
+     * @return true when `a.len == b.len` and every byte matches
+     */
+    #hotcode
+    bool constantTimeEquals(u8[] a, u8[] b) {
+        if (a.len != b.len) return false;
+        u8 diff = 0;
+        for (bytes i : [0, a.len]) {
+            if (i < b.len) {
+                diff = diff | (a[i] ^ b[i]);
+            }
+        }
+        return diff == 0;
+    }
+
+    /**
+     * Overwrites every byte of `buf` with zero in place.
+     *
+     * @param buf byte slice to scrub
+     */
+    #hotcode
+    fn scrub(u8[] buf) {
+        for (bytes i : [0, buf.len]) {
+            buf[i] = 0;
+        }
+    }
+
+    /**
+     * Rotates a 32-bit unsigned integer right by `n` bits (`1..31`).
+     *
+     * @param x value
+     * @param n shift amount
+     * @return rotated 32-bit value
+     */
+    private u32 rotr32(u32 x, u32 n) {
+        u32 v = x & 0xffffffff;
+        u32 s = n & 31;
+        if (s == 0) return v;
+        u32 inv = (32 - s) & 31;
+        return ((v >> s) | (v << inv)) & 0xffffffff;
+    }
+
+    /**
+     * Returns the 64-entry NIST FIPS 180-4 SHA-256 round constant table.
+     *
+     * @return 64-word round constant array
+     */
+    private array<u32> roundTable() {
+        array<u32> k = Array(64);
+        k[0] = 0x428a2f98;  k[1] = 0x71374491;  k[2] = 0xb5c0fbcf;  k[3] = 0xe9b5dba5;
+        k[4] = 0x3956c25b;  k[5] = 0x59f111f1;  k[6] = 0x923f82a4;  k[7] = 0xab1c5ed5;
+        k[8] = 0xd807aa98;  k[9] = 0x12835b01;  k[10] = 0x243185be; k[11] = 0x550c7dc3;
+        k[12] = 0x72be5d74; k[13] = 0x80deb1fe; k[14] = 0x9bdc06a7; k[15] = 0xc19bf174;
+        k[16] = 0xe49b69c1; k[17] = 0xefbe4786; k[18] = 0x0fc19dc6; k[19] = 0x240ca1cc;
+        k[20] = 0x2de92c6f; k[21] = 0x4a7484aa; k[22] = 0x5cb0a9dc; k[23] = 0x76f988da;
+        k[24] = 0x983e5152; k[25] = 0xa831c66d; k[26] = 0xb00327c8; k[27] = 0xbf597fc7;
+        k[28] = 0xc6e00bf3; k[29] = 0xd5a79147; k[30] = 0x06ca6351; k[31] = 0x14292967;
+        k[32] = 0x27b70a85; k[33] = 0x2e1b2138; k[34] = 0x4d2c6dfc; k[35] = 0x53380d13;
+        k[36] = 0x650a7354; k[37] = 0x766a0abb; k[38] = 0x81c2c92e; k[39] = 0x92722c85;
+        k[40] = 0xa2bfe8a1; k[41] = 0xa81a664b; k[42] = 0xc24b8b70; k[43] = 0xc76c51a3;
+        k[44] = 0xd192e819; k[45] = 0xd6990624; k[46] = 0xf40e3585; k[47] = 0x106aa070;
+        k[48] = 0x19a4c116; k[49] = 0x1e376c08; k[50] = 0x2748774c; k[51] = 0x34b0bcb5;
+        k[52] = 0x391c0cb3; k[53] = 0x4ed8aa4a; k[54] = 0x5b9cca4f; k[55] = 0x682e6ff3;
+        k[56] = 0x748f82ee; k[57] = 0x78a5636f; k[58] = 0x84c87814; k[59] = 0x8cc70208;
+        k[60] = 0x90befffa; k[61] = 0xa4506ceb; k[62] = 0xbef9a3f7; k[63] = 0xc67178f2;
+        return k;
+    }
+
+    /**
+     * Compresses one 64-byte block from `block[off .. off + 64)` into `state[0..7]`.
+     *
+     * @param state 8-word working state
+     * @param k     64-word round constants
+     * @param w     64-word message schedule scratch
+     * @param block input byte slice
+     * @param off   starting byte offset in `block`
+     */
+    private fn compress(u32[] state, u32[] k, u32[] w, u8[] block, bytes off) {
+        if (state.len < 8 || k.len < 64 || w.len < 64 || off + 64 > block.len) return;
+        for (bytes i : [0, 16]) {
+            bytes p = off + i * 4;
+            if (p + 4 <= block.len) {
+                w[i] = (((u32) block[p]) << 24)
+                    | (((u32) block[p + 1]) << 16)
+                    | (((u32) block[p + 2]) << 8)
+                    | ((u32) block[p + 3]);
+            }
+        }
+        for (bytes i : [16, 64]) {
+            u32 w2 = w[i - 2] & 0xffffffff;
+            u32 w15 = w[i - 15] & 0xffffffff;
+            u32 s1 = Sha256.rotr32(w2, 17) ^ Sha256.rotr32(w2, 19) ^ (w2 >> 10);
+            u32 s0 = Sha256.rotr32(w15, 7) ^ Sha256.rotr32(w15, 18) ^ (w15 >> 3);
+            w[i] = (s1 + w[i - 7] + s0 + w[i - 16]) & 0xffffffff;
+        }
+
+        u32 a = state[0] & 0xffffffff;
+        u32 b = state[1] & 0xffffffff;
+        u32 c = state[2] & 0xffffffff;
+        u32 d = state[3] & 0xffffffff;
+        u32 e = state[4] & 0xffffffff;
+        u32 f = state[5] & 0xffffffff;
+        u32 g = state[6] & 0xffffffff;
+        u32 h = state[7] & 0xffffffff;
+
+        for (bytes i : [0, 64]) {
+            u32 ep1 = Sha256.rotr32(e, 6) ^ Sha256.rotr32(e, 11) ^ Sha256.rotr32(e, 25);
+            u32 ch = (e & f) ^ ((e ^ 0xffffffff) & g);
+            u32 t1 = (h + ep1 + ch + k[i] + w[i]) & 0xffffffff;
+            u32 ep0 = Sha256.rotr32(a, 2) ^ Sha256.rotr32(a, 13) ^ Sha256.rotr32(a, 22);
+            u32 maj = (a & b) ^ (a & c) ^ (b & c);
+            u32 t2 = (ep0 + maj) & 0xffffffff;
+            h = g;
+            g = f;
+            f = e;
+            e = (d + t1) & 0xffffffff;
+            d = c;
+            c = b;
+            b = a;
+            a = (t1 + t2) & 0xffffffff;
+        }
+
+        state[0] = (state[0] + a) & 0xffffffff;
+        state[1] = (state[1] + b) & 0xffffffff;
+        state[2] = (state[2] + c) & 0xffffffff;
+        state[3] = (state[3] + d) & 0xffffffff;
+        state[4] = (state[4] + e) & 0xffffffff;
+        state[5] = (state[5] + f) & 0xffffffff;
+        state[6] = (state[6] + g) & 0xffffffff;
+        state[7] = (state[7] + h) & 0xffffffff;
+    }
+
+    /**
+     * Computes the NIST FIPS 180-4 SHA-256 digest of `data` into `outDigest[0..32)`.
+     *
+     * @param data      input message bytes
+     * @param outDigest destination slice (must have length `>= 32`)
+     * @return true on success, false if `outDigest.len < 32`
+     */
+    bool digest(u8[] data, u8[] outDigest) {
+        if (outDigest.len < DIGEST_SIZE) return false;
+        array<u32> state = Array(8);
+        state[0] = 0x6a09e667; state[1] = 0xbb67ae85;
+        state[2] = 0x3c6ef372; state[3] = 0xa54ff53a;
+        state[4] = 0x510e527f; state[5] = 0x9b05688c;
+        state[6] = 0x1f83d9ab; state[7] = 0x5be0cd19;
+        array<u32> k = Sha256.roundTable();
+        array<u32> w = Array(64);
+        array<u8> tail = Array(64);
+
+        bytes off = 0;
+        while (off + 64 <= data.len) {
+            Sha256.compress(state.view(), k.view(), w.view(), data, off);
+            off = off + 64;
+        }
+        bytes rem = data.len - off;
+        for (bytes i : [0, rem]) {
+            if (i < tail.len && off + i < data.len) {
+                tail[i] = data[off + i];
+            }
+        }
+        if (rem < tail.len) {
+            tail[rem] = 0x80;
+        }
+        bytes pos = rem + 1;
+        if (pos > 56) {
+            for (bytes i : [pos, 64]) {
+                if (i < tail.len) tail[i] = 0;
+            }
+            Sha256.compress(state.view(), k.view(), w.view(), tail.view(), 0);
+            for (bytes i : [0, 56]) {
+                if (i < tail.len) tail[i] = 0;
+            }
+        } else {
+            for (bytes i : [pos, 56]) {
+                if (i < tail.len) tail[i] = 0;
+            }
+        }
+        u64 bits = (u64) data.len * 8;
+        for (bytes i : [0, 8]) {
+            u64 shift = (7 - (u64) i) * 8;
+            if (56 + i < tail.len) {
+                tail[56 + i] = (u8) ((bits >> shift) & 255);
+            }
+        }
+        Sha256.compress(state.view(), k.view(), w.view(), tail.view(), 0);
+
+        for (bytes i : [0, 8]) {
+            u32 word = state[i];
+            outDigest[i * 4] = (u8) ((word >> 24) & 255);
+            outDigest[i * 4 + 1] = (u8) ((word >> 16) & 255);
+            outDigest[i * 4 + 2] = (u8) ((word >> 8) & 255);
+            outDigest[i * 4 + 3] = (u8) (word & 255);
+        }
+        Sha256.scrub(tail.view());
+        return true;
+    }
+}
