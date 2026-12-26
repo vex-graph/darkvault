@@ -1,0 +1,307 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package vex.security.vault
+
+#import vex.security.aead.ChaCha20Poly1305
+#import vex.security.hash.Sha256
+#import vex.security.random.SecureRandom
+
+/**
+ * Pure-Vex length-hiding padded AEAD framing (`VexFrame`) for wire and disk.
+ *
+ * Use `VexFrame.seal` and `VexFrame.open` to hide payload lengths behind
+ * either fixed-size buckets (`PAD_FIXED`, default 1024 bytes) or Padme
+ * logarithmic buckets (`PAD_PADME`, at most 12% overhead).
+ *
+ * How it works: packs `[4-byte LE realLen || plaintext || SecureRandom pad]`,
+ * generates a fresh 12-byte OS-random nonce, binds the 20-byte `VF` wire
+ * header plus caller AAD into ChaCha20-Poly1305, and verifies the tag before
+ * decrypting and unpadding (scrubbing all scratch and failed outputs to zero).
+ *
+ * Memory, Ownership & `#hotcode`: stateless utility class (no `struct {}`).
+ * Allocates temporary inner and combined-AAD buffers in the active arena and
+ * scrubs them before returning (not `#hotcode`-safe).
+ *
+ * Scope and Limitations:
+ * - EXTERNAL VALIDATION REQUIRED (`EXTERNAL_AUDIT_REQUIRED == true`): wire-
+ *   compatible with C23 `darkvault/custom/vex_frame.c`, pending external audit.
+ * - Maximum payload length is `MAX_PAYLOAD = 16777216` bytes (16 MiB).
+ *
+ * Example:
+ * ```vex
+ * bytes need = VexFrame.wireSize(VexFrame.PAD_FIXED, 1024, pt.len);
+ * array<u8> wire = Array(need);
+ * bytes wrote = VexFrame.seal(VexFrame.PAD_FIXED, 1024, key, aad, pt, wire.view());
+ * ```
+ *
+ * @see vex.security.aead.ChaCha20Poly1305
+ * @see vex.security.DarkVaultCrypto
+ */
+class VexFrame {
+    /**
+     * Explicit audit gate flag: true until independently audited externally.
+     */
+    #final bool EXTERNAL_AUDIT_REQUIRED = true;
+
+    #final u32 PAD_FIXED = 1;
+    #final u32 PAD_PADME = 2;
+    #final u8 MAGIC_0 = 0x56;
+    #final u8 MAGIC_1 = 0x46;
+    #final u8 VERSION_1 = 1;
+    #final u8 SUITE_CHACHA20P1305 = 1;
+    #final bytes HEADER_SIZE = 20;
+    #final bytes INNER_LEN_SIZE = 4;
+    #final bytes TAG_SIZE = 16;
+    #final bytes KEY_SIZE = 32;
+    #final bytes NONCE_SIZE = 12;
+    #final bytes DEFAULT_BUCKET = 1024;
+    #final bytes MIN_BUCKET = 64;
+    #final bytes MAX_PAYLOAD = 16777216;
+
+    /**
+     * Encodes a 32-bit unsigned integer into 4 little-endian bytes at `off`.
+     *
+     * @param out destination slice
+     * @param off byte offset
+     * @param v   value to encode
+     */
+    private fn storeLe32(u8[] out, bytes off, u32 v) {
+        if (off + 4 > out.len) return;
+        out[off] = (u8) (v & 255);
+        out[off + 1] = (u8) ((v >> 8) & 255);
+        out[off + 2] = (u8) ((v >> 16) & 255);
+        out[off + 3] = (u8) ((v >> 24) & 255);
+    }
+
+    /**
+     * Decodes 4 little-endian bytes at `off` into a 32-bit unsigned integer.
+     *
+     * @param src source slice
+     * @param off byte offset
+     * @return decoded `u32`
+     */
+    private u32 loadLe32(u8[] src, bytes off) {
+        if (off + 4 > src.len) return 0;
+        return ((u32) src[off])
+            | (((u32) src[off + 1]) << 8)
+            | (((u32) src[off + 2]) << 16)
+            | (((u32) src[off + 3]) << 24);
+    }
+
+    /**
+     * Computes `floor(log2(x))` for `x > 0`.
+     *
+     * @param x positive byte count
+     * @return integer `log2` floor
+     */
+    private u32 floorLog2(bytes x) {
+        u32 e = 0;
+        bytes v = x;
+        while (v > 1) {
+            v = v >> 1;
+            e = e + 1;
+        }
+        return e;
+    }
+
+    /**
+     * Computes the Padme logarithmic padded length (`<= 12%` overhead).
+     *
+     * @param length inner byte length (`>= 1`)
+     * @return Padme-rounded byte length
+     */
+    private bytes padmeLength(bytes length) {
+        if (length <= 1) return 1;
+        u32 e = floorLog2(length);
+        u32 s = floorLog2((bytes) e) + 1;
+        u32 lastBits = 0;
+        if (e > s) lastBits = e - s;
+        u32 shift = lastBits & 63;
+        bytes bitMask = (((bytes) 1) << shift) - 1;
+        return (length + bitMask) & (bitMask ^ 0xffffffffffffffff);
+    }
+
+    /**
+     * Computes the padded inner plaintext length for a given payload length.
+     *
+     * @param mode        `PAD_FIXED` or `PAD_PADME`
+     * @param bucketBytes fixed bucket size (`PAD_FIXED`) or floor (`PAD_PADME`)
+     * @param payloadLen  raw payload length in bytes
+     * @return padded inner byte length (`>= 4 + payloadLen`), or `0` on invalid input
+     */
+    bytes paddedSize(u32 mode, bytes bucketBytes, bytes payloadLen) {
+        if (payloadLen > MAX_PAYLOAD) return 0;
+        bytes innerMin = INNER_LEN_SIZE + payloadLen;
+        bytes bucket = bucketBytes;
+        if (bucket < MIN_BUCKET) bucket = MIN_BUCKET;
+        if (mode == PAD_FIXED) {
+            bytes rem = innerMin % bucket;
+            if (rem == 0) return innerMin;
+            return innerMin + (bucket - rem);
+        }
+        if (mode == PAD_PADME) {
+            bytes padded = padmeLength(innerMin);
+            if (padded < bucket) return bucket;
+            return padded;
+        }
+        return 0;
+    }
+
+    /**
+     * Computes the exact total wire byte size for a sealed frame.
+     *
+     * @param mode        `PAD_FIXED` or `PAD_PADME`
+     * @param bucketBytes fixed bucket size or minimum floor
+     * @param payloadLen  raw payload length in bytes
+     * @return total wire bytes (`HEADER_SIZE + padded + TAG_SIZE`), or `0` on error
+     */
+    bytes wireSize(u32 mode, bytes bucketBytes, bytes payloadLen) {
+        bytes padded = paddedSize(mode, bucketBytes, payloadLen);
+        if (padded == 0) return 0;
+        return HEADER_SIZE + padded + TAG_SIZE;
+    }
+
+    /**
+     * Pads, encrypts, and authenticates `plaintext` into `outWire`.
+     *
+     * @param mode        `PAD_FIXED` or `PAD_PADME`
+     * @param bucketBytes fixed bucket size or minimum floor (`0` clamps to `MIN_BUCKET`)
+     * @param key         32-byte AEAD key
+     * @param aad         optional associated data (may be empty)
+     * @param plaintext   payload bytes (may be empty)
+     * @param outWire     destination buffer (at least `wireSize(...)` bytes)
+     * @return exact wire bytes written on success, or `0` on failure
+     */
+    bytes seal(u32 mode, bytes bucketBytes, u8[] key, u8[] aad, u8[] plaintext, u8[] outWire) {
+        if (key.len < KEY_SIZE) return 0;
+        bytes paddedLen = paddedSize(mode, bucketBytes, plaintext.len);
+        if (paddedLen == 0) return 0;
+        bytes totalWire = HEADER_SIZE + paddedLen + TAG_SIZE;
+        if (outWire.len < totalWire || totalWire < HEADER_SIZE + TAG_SIZE) return 0;
+        array<u8> nonce = Array(NONCE_SIZE);
+        if (!SecureRandom.fillBytes(nonce.view())) return 0;
+        if (outWire.len < 20) return 0;
+        outWire[0] = MAGIC_0;
+        outWire[1] = MAGIC_1;
+        outWire[2] = VERSION_1;
+        outWire[3] = SUITE_CHACHA20P1305;
+        outWire[4] = (u8) (mode & 255);
+        outWire[5] = 0;
+        outWire[6] = 0;
+        outWire[7] = 0;
+        for (bytes i : [0, NONCE_SIZE]) {
+            if (8 + i < outWire.len) outWire[8 + i] = nonce[i];
+        }
+        array<u8> innerBuf = Array(paddedLen);
+        storeLe32(innerBuf.view(), 0, (u32) plaintext.len);
+        for (bytes i : [0, plaintext.len]) {
+            if (INNER_LEN_SIZE + i < innerBuf.len) {
+                innerBuf[INNER_LEN_SIZE + i] = plaintext[i];
+            }
+        }
+        bytes padOffset = INNER_LEN_SIZE + plaintext.len;
+        if (padOffset < paddedLen && paddedLen <= innerBuf.len) {
+            if (!SecureRandom.fillBytes(innerBuf.view()[padOffset, paddedLen])) {
+                Sha256.scrub(innerBuf.view());
+                Sha256.scrub(nonce.view());
+                return 0;
+            }
+        }
+        array<u8> combinedAad = Array(HEADER_SIZE + aad.len);
+        for (bytes i : [0, HEADER_SIZE]) {
+            if (i < combinedAad.len && i < outWire.len) combinedAad[i] = outWire[i];
+        }
+        for (bytes i : [0, aad.len]) {
+            if (HEADER_SIZE + i < combinedAad.len) combinedAad[HEADER_SIZE + i] = aad[i];
+        }
+        bytes tagOff = HEADER_SIZE + paddedLen;
+        if (HEADER_SIZE > tagOff || tagOff > totalWire || totalWire > outWire.len) {
+            Sha256.scrub(innerBuf.view());
+            Sha256.scrub(nonce.view());
+            return 0;
+        }
+        bool ok = ChaCha20Poly1305.encrypt(
+            key,
+            nonce.view(),
+            combinedAad.view(),
+            innerBuf.view(),
+            outWire[HEADER_SIZE, tagOff],
+            outWire[tagOff, totalWire]
+        );
+        Sha256.scrub(innerBuf.view());
+        Sha256.scrub(nonce.view());
+        if (!ok) return 0;
+        return totalWire;
+    }
+
+    /**
+     * Verifies authentication tag, decrypts, and unpads a sealed `VexFrame`.
+     *
+     * @param key          32-byte AEAD key
+     * @param aad          optional associated data matching `seal`
+     * @param wire         sealed frame bytes
+     * @param outPlaintext destination buffer for unpadded payload
+     * @return exact payload byte count (`>= 0`) on success, or `-1` on failure
+     */
+    i64 open(u8[] key, u8[] aad, u8[] wire, u8[] outPlaintext) {
+        if (key.len < KEY_SIZE) return -1;
+        if (wire.len < HEADER_SIZE + INNER_LEN_SIZE + TAG_SIZE) return -1;
+        if (wire[0] != MAGIC_0 || wire[1] != MAGIC_1) return -1;
+        if (wire[2] != VERSION_1 || wire[3] != SUITE_CHACHA20P1305) return -1;
+        bytes paddedLen = wire.len - HEADER_SIZE - TAG_SIZE;
+        if (paddedLen > MAX_PAYLOAD + DEFAULT_BUCKET + INNER_LEN_SIZE) return -1;
+        array<u8> combinedAad = Array(HEADER_SIZE + aad.len);
+        for (bytes i : [0, HEADER_SIZE]) {
+            if (i < combinedAad.len && i < wire.len) combinedAad[i] = wire[i];
+        }
+        for (bytes i : [0, aad.len]) {
+            if (HEADER_SIZE + i < combinedAad.len) combinedAad[HEADER_SIZE + i] = aad[i];
+        }
+        array<u8> innerBuf = Array(paddedLen);
+        bytes tagOff = HEADER_SIZE + paddedLen;
+        if (HEADER_SIZE > tagOff || tagOff > wire.len) return -1;
+        bool ok = ChaCha20Poly1305.decrypt(
+            key,
+            wire[8, HEADER_SIZE],
+            combinedAad.view(),
+            wire[HEADER_SIZE, tagOff],
+            wire[tagOff, wire.len],
+            innerBuf.view()
+        );
+        if (!ok) {
+            Sha256.scrub(innerBuf.view());
+            Sha256.scrub(outPlaintext);
+            return -1;
+        }
+        u32 realLen = loadLe32(innerBuf.view(), 0);
+        bytes realBytes = (bytes) realLen;
+        if (realBytes > paddedLen - INNER_LEN_SIZE || realBytes > outPlaintext.len) {
+            Sha256.scrub(innerBuf.view());
+            Sha256.scrub(outPlaintext);
+            return -1;
+        }
+        for (bytes i : [0, realBytes]) {
+            if (INNER_LEN_SIZE + i < innerBuf.len && i < outPlaintext.len) {
+                outPlaintext[i] = innerBuf[INNER_LEN_SIZE + i];
+            }
+        }
+        Sha256.scrub(innerBuf.view());
+        return (i64) realBytes;
+    }
+}
