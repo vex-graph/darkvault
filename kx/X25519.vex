@@ -1,0 +1,354 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package vex.security.kx
+
+#import vex.security.hash.Sha256
+#import vex.security.random.SecureRandom
+
+/**
+ * Pure-Vex RFC 7748 X25519 Elliptic-Curve Diffie-Hellman key agreement over
+ * Curve25519 (`GF(2^255 - 19)`).
+ *
+ * Use `X25519.keypair`, `X25519.publicFromSecret`, and `X25519.sharedSecret`
+ * for ephemeral or static Diffie-Hellman key exchange. Always pass the derived
+ * shared secret through `vex.security.kdf.Hkdf` before using it as an AEAD key.
+ *
+ * How it works: implements the constant-time 255-step Montgomery ladder using
+ * 16-limb signed 64-bit field arithmetic (`2^16` radix) with branchless
+ * conditional swaps, canonical reduction mod `2^255 - 19`, and rejection of
+ * all-zero low-order peer shared secrets.
+ *
+ * Memory, Ownership & `#hotcode`: stateless utility class (no `struct {}`).
+ * Writes into caller-owned 32-byte `u8[]` slices and scrubs the clamped scalar
+ * before returning (not `#hotcode`-safe).
+ *
+ * Scope and Limitations:
+ * - EXTERNAL VALIDATION REQUIRED (`EXTERNAL_AUDIT_REQUIRED == true`): verified
+ *   against RFC 7748 Section 6.1 vectors, pending independent external audit.
+ *
+ * Example:
+ * ```vex
+ * array<u8> pub = Array(32);
+ * array<u8> sec = Array(32);
+ * bool ok = X25519.keypair(pub.view(), sec.view());
+ * ```
+ *
+ * @see vex.security.kdf.Hkdf
+ * @see vex.security.sign.Ed25519
+ * @see vex.security.DarkVaultCrypto
+ */
+class X25519 {
+    /**
+     * Explicit audit gate flag: true until independently audited externally.
+     */
+    #final bool EXTERNAL_AUDIT_REQUIRED = true;
+
+    /**
+     * X25519 key and shared-secret length in bytes (`32`).
+     */
+    #final bytes KEY_SIZE = 32;
+
+    /**
+     * Reduces a 16-limb GF(2^255 - 19) field element with carries in place.
+     *
+     * @param o 16-limb signed field element
+     */
+    private fn feCarry(i64[] o) {
+        if (o.len < 16) return;
+        for (bytes i : [0, 16]) {
+            o[i] = o[i] + 65536;
+            i64 c = o[i] >> 16;
+            if (i < 15) {
+                o[i + 1] = o[i + 1] + (c - 1);
+            } else {
+                o[0] = o[0] + 38 * (c - 1);
+            }
+            o[i] = o[i] - (c << 16);
+        }
+    }
+
+    /**
+     * Branchlessly swaps two 16-limb field elements when `b == 1`.
+     *
+     * @param p first field element
+     * @param q second field element
+     * @param b swap selector (`0` or `1`)
+     */
+    private fn feCswap(i64[] p, i64[] q, i64 b) {
+        if (p.len < 16 || q.len < 16) return;
+        i64 c = ~(b - 1);
+        for (bytes i : [0, 16]) {
+            i64 t = c & (p[i] ^ q[i]);
+            p[i] = p[i] ^ t;
+            q[i] = q[i] ^ t;
+        }
+    }
+
+    /**
+     * Unpacks 32 little-endian bytes into a 16-limb field element (clearing top bit).
+     *
+     * @param o  destination 16-limb field element
+     * @param in 32-byte little-endian coordinate
+     */
+    private fn feUnpack(i64[] o, u8[] in) {
+        if (o.len < 16 || in.len < 32) return;
+        for (bytes i : [0, 16]) {
+            o[i] = (i64) in[2 * i] + (((i64) in[2 * i + 1]) << 8);
+        }
+        o[15] = o[15] & 0x7fff;
+    }
+
+    /**
+     * Packs a 16-limb field element into canonical 32 little-endian bytes mod p.
+     *
+     * @param out destination 32-byte slice
+     * @param in  input 16-limb field element
+     */
+    private fn fePack(u8[] out, i64[] in) {
+        if (out.len < 32 || in.len < 16) return;
+        array<i64> t = Array(16);
+        array<i64> m = Array(16);
+        for (bytes i : [0, 16]) {
+            t[i] = in[i];
+        }
+        X25519.feCarry(t.view());
+        X25519.feCarry(t.view());
+        X25519.feCarry(t.view());
+
+        for (bytes j : [0, 2]) {
+            m[0] = t[0] - 0xffed;
+            for (bytes i : [1, 15]) {
+                m[i] = t[i] - 0xffff - ((m[i - 1] >> 16) & 1);
+                m[i - 1] = m[i - 1] & 0xffff;
+            }
+            m[15] = t[15] - 0x7fff - ((m[14] >> 16) & 1);
+            i64 b = (m[15] >> 16) & 1;
+            m[14] = m[14] & 0xffff;
+            X25519.feCswap(t.view(), m.view(), 1 - b);
+        }
+        for (bytes i : [0, 16]) {
+            out[2 * i] = (u8) (t[i] & 255);
+            out[2 * i + 1] = (u8) ((t[i] >> 8) & 255);
+        }
+    }
+
+    /**
+     * Adds two 16-limb field elements (`o = a + b`).
+     *
+     * @param o destination
+     * @param a left operand
+     * @param b right operand
+     */
+    private fn feAdd(i64[] o, i64[] a, i64[] b) {
+        if (o.len < 16 || a.len < 16 || b.len < 16) return;
+        for (bytes i : [0, 16]) {
+            o[i] = a[i] + b[i];
+        }
+    }
+
+    /**
+     * Subtracts two 16-limb field elements (`o = a - b`).
+     *
+     * @param o destination
+     * @param a left operand
+     * @param b right operand
+     */
+    private fn feSub(i64[] o, i64[] a, i64[] b) {
+        if (o.len < 16 || a.len < 16 || b.len < 16) return;
+        for (bytes i : [0, 16]) {
+            o[i] = a[i] - b[i];
+        }
+    }
+
+    /**
+     * Multiplies two 16-limb field elements modulo `2^255 - 19`.
+     *
+     * @param o   destination
+     * @param a   left operand
+     * @param b   right operand
+     * @param tmp 31-element scratch buffer
+     */
+    private fn feMul(i64[] o, i64[] a, i64[] b, i64[] tmp) {
+        if (o.len < 16 || a.len < 16 || b.len < 16 || tmp.len < 31) return;
+        for (bytes i : [0, 31]) {
+            tmp[i] = 0;
+        }
+        for (bytes i : [0, 16]) {
+            for (bytes j : [0, 16]) {
+                tmp[i + j] = tmp[i + j] + a[i] * b[j];
+            }
+        }
+        for (bytes i : [0, 15]) {
+            tmp[i] = tmp[i] + 38 * tmp[i + 16];
+        }
+        for (bytes i : [0, 16]) {
+            o[i] = tmp[i];
+        }
+        X25519.feCarry(o);
+        X25519.feCarry(o);
+    }
+
+    /**
+     * Computes multiplicative inverse `in^(p - 2) mod (2^255 - 19)`.
+     *
+     * @param o   destination
+     * @param in  input field element
+     * @param tmp 31-element scratch buffer
+     */
+    private fn feInv(i64[] o, i64[] in, i64[] tmp) {
+        if (o.len < 16 || in.len < 16) return;
+        array<i64> c = Array(16);
+        for (bytes i : [0, 16]) {
+            c[i] = in[i];
+        }
+        for (i32 a = 253; a >= 0; a--) {
+            X25519.feMul(c.view(), c.view(), c.view(), tmp);
+            if (a != 2 && a != 4) {
+                X25519.feMul(c.view(), c.view(), in, tmp);
+            }
+        }
+        for (bytes i : [0, 16]) {
+            o[i] = c[i];
+        }
+    }
+
+    /**
+     * Private RFC 7748 constant-time Curve25519 Montgomery ladder scalar multiply.
+     *
+     * @param out    32-byte result u-coordinate
+     * @param scalar 32-byte secret scalar
+     * @param point  32-byte input u-coordinate
+     */
+    private fn scalarmult(u8[] out, u8[] scalar, u8[] point) {
+        if (out.len < 32 || scalar.len < 32 || point.len < 32) return;
+        array<u8> z = Array(32);
+        for (bytes i : [0, 32]) {
+            z[i] = scalar[i];
+        }
+        z[0] = z[0] & 248;
+        z[31] = (z[31] & 127) | 64;
+
+        array<i64> x = Array(16);
+        array<i64> a = Array(16);
+        array<i64> b = Array(16);
+        array<i64> c = Array(16);
+        array<i64> d = Array(16);
+        array<i64> e = Array(16);
+        array<i64> f = Array(16);
+        array<i64> a121665 = Array(16);
+        array<i64> mulTmp = Array(31);
+
+        X25519.feUnpack(x.view(), point);
+        a[0] = 1;
+        d[0] = 1;
+        for (bytes i : [0, 16]) {
+            b[i] = x[i];
+        }
+        a121665[0] = 0xdb41;
+        a121665[1] = 1;
+
+        for (i32 i = 254; i >= 0; i--) {
+            bytes byteIdx = (bytes) (i >> 3);
+            u32 bitIdx = (u32) (i & 7);
+            i64 r = 0;
+            if (byteIdx < z.len) {
+                r = (i64) ((z[byteIdx] >> bitIdx) & 1);
+            }
+            X25519.feCswap(a.view(), b.view(), r);
+            X25519.feCswap(c.view(), d.view(), r);
+            X25519.feAdd(e.view(), a.view(), c.view());
+            X25519.feSub(a.view(), a.view(), c.view());
+            X25519.feAdd(c.view(), b.view(), d.view());
+            X25519.feSub(b.view(), b.view(), d.view());
+            X25519.feMul(d.view(), e.view(), e.view(), mulTmp.view());
+            X25519.feMul(f.view(), a.view(), a.view(), mulTmp.view());
+            X25519.feMul(a.view(), c.view(), a.view(), mulTmp.view());
+            X25519.feMul(c.view(), b.view(), e.view(), mulTmp.view());
+            X25519.feAdd(e.view(), a.view(), c.view());
+            X25519.feSub(a.view(), a.view(), c.view());
+            X25519.feMul(b.view(), a.view(), a.view(), mulTmp.view());
+            X25519.feSub(c.view(), d.view(), f.view());
+            X25519.feMul(a.view(), c.view(), a121665.view(), mulTmp.view());
+            X25519.feAdd(a.view(), a.view(), d.view());
+            X25519.feMul(c.view(), c.view(), a.view(), mulTmp.view());
+            X25519.feMul(a.view(), d.view(), f.view(), mulTmp.view());
+            X25519.feMul(d.view(), b.view(), x.view(), mulTmp.view());
+            X25519.feMul(b.view(), e.view(), e.view(), mulTmp.view());
+            X25519.feCswap(a.view(), b.view(), r);
+            X25519.feCswap(c.view(), d.view(), r);
+        }
+
+        X25519.feInv(c.view(), c.view(), mulTmp.view());
+        X25519.feMul(a.view(), a.view(), c.view(), mulTmp.view());
+        X25519.fePack(out, a.view());
+        Sha256.scrub(z.view());
+    }
+
+    /**
+     * Derives the 32-byte RFC 7748 X25519 public key from `secretKey`.
+     *
+     * @param secretKey    32-byte secret scalar
+     * @param outPublicKey destination 32-byte public key
+     * @return true on success, false if either slice has length `< 32`
+     */
+    bool publicFromSecret(u8[] secretKey, u8[] outPublicKey) {
+        if (secretKey.len < KEY_SIZE || outPublicKey.len < KEY_SIZE) return false;
+        array<u8> base = Array(32);
+        base[0] = 9;
+        X25519.scalarmult(outPublicKey, secretKey, base.view());
+        return true;
+    }
+
+    /**
+     * Computes the 32-byte RFC 7748 X25519 shared secret with `peerPublicKey`,
+     * rejecting low-order peer points that produce an all-zero shared secret.
+     *
+     * @param secretKey     local 32-byte secret key
+     * @param peerPublicKey peer's 32-byte public key
+     * @param outShared     destination 32-byte shared secret
+     * @return true on success, false on short slice or low-order peer point
+     */
+    bool sharedSecret(u8[] secretKey, u8[] peerPublicKey, u8[] outShared) {
+        if (secretKey.len < KEY_SIZE || peerPublicKey.len < KEY_SIZE || outShared.len < KEY_SIZE) {
+            return false;
+        }
+        X25519.scalarmult(outShared, secretKey, peerPublicKey);
+        u8 acc = 0;
+        for (bytes i : [0, 32]) {
+            acc = acc | outShared[i];
+        }
+        return acc != 0;
+    }
+
+    /**
+     * Generates a fresh 32-byte X25519 keypair using `SecureRandom`.
+     *
+     * @param outPublicKey destination 32-byte public key
+     * @param outSecretKey destination 32-byte secret key
+     * @return true on success, false on OS CSPRNG failure or short buffer
+     */
+    bool keypair(u8[] outPublicKey, u8[] outSecretKey) {
+        if (outPublicKey.len < KEY_SIZE || outSecretKey.len < KEY_SIZE) return false;
+        if (!SecureRandom.fillBytes(outSecretKey[0, 32])) {
+            Sha256.scrub(outSecretKey[0, 32]);
+            return false;
+        }
+        return X25519.publicFromSecret(outSecretKey, outPublicKey);
+    }
+}

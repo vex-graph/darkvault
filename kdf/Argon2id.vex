@@ -1,0 +1,512 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package vex.security.kdf
+
+#import vex.security.hash.Blake2b
+#import vex.security.hash.Sha256
+
+/**
+ * Pure-Vex RFC 9106 Argon2id memory-hard password-based key derivation
+ * function built directly over `vex.security.hash.Blake2b`.
+ *
+ * Use `Argon2id.derive` to stretch user passwords or low-entropy secrets into
+ * fixed-length cryptographic keys with configurable memory cost (`memoryKiB`),
+ * iteration passes (`passes`), and parallelism lanes (`lanes`).
+ *
+ * How it works: implements RFC 9106 Argon2id (version `0x13`, type `2`) using
+ * data-independent addressing (`Argon2i`) for the first two slices of pass `0`
+ * and data-dependent addressing (`Argon2d`) thereafter, BlaMka `G` mixing over
+ * 1024-byte blocks, and BLAKE2b `H'` variable-length hashing. All working
+ * memory blocks are scrubbed to zero before returning.
+ *
+ * Memory, Ownership & `#hotcode`: stateless utility class (no `struct {}`).
+ * Allocates `memoryBlocks * 1024` bytes in the active arena for the duration
+ * of `derive`, scrubs every word to zero, and writes the derived tag into the
+ * caller's `outTag` slice (not `#hotcode`-safe).
+ *
+ * Scope and Limitations:
+ * - EXTERNAL VALIDATION REQUIRED (`EXTERNAL_AUDIT_REQUIRED == true`): verified
+ *   against RFC 9106 test vectors, pending independent external audit.
+ * - Requires `memoryKiB >= 8 * lanes`, `lanes >= 1`, `passes >= 1`,
+ *   `salt.len >= 8`, `password.len >= 1`, and `4 <= outTag.len <= 1024`.
+ *
+ * Example:
+ * ```vex
+ * array<u8> tag = Array(32);
+ * bool ok = Argon2id.derive(32, 3, 1, pass, salt, empty, empty, tag.view());
+ * ```
+ *
+ * @see vex.security.hash.Blake2b
+ * @see vex.security.kdf.Hkdf
+ * @see vex.security.DarkVaultCrypto
+ */
+class Argon2id {
+    /**
+     * Explicit audit gate flag: true until independently audited externally.
+     */
+    #final bool EXTERNAL_AUDIT_REQUIRED = true;
+
+    #final u32 SYNC_POINTS = 4;
+    #final bytes BLOCK_WORDS = 128;
+    #final bytes BLOCK_BYTES = 1024;
+    #final u32 VERSION_13 = 19;
+    #final u32 TYPE_ID = 2;
+    #final bytes SALT_MIN = 8;
+    #final bytes TAG_MIN = 4;
+    #final bytes TAG_MAX = 1024;
+
+    /**
+     * Stores a little-endian 32-bit unsigned integer into `buf` at `off`.
+     *
+     * @param buf destination slice
+     * @param off byte offset
+     * @param v   value to store
+     */
+    private fn storeLe32(u8[] buf, bytes off, u32 v) {
+        if (off + 4 > buf.len) return;
+        buf[off] = (u8) (v & 255);
+        buf[off + 1] = (u8) ((v >> 8) & 255);
+        buf[off + 2] = (u8) ((v >> 16) & 255);
+        buf[off + 3] = (u8) ((v >> 24) & 255);
+    }
+
+    /**
+     * Loads a little-endian 64-bit unsigned integer from `buf` at `off`.
+     *
+     * @param buf source slice
+     * @param off byte offset
+     * @return decoded `u64`
+     */
+    private u64 loadLe64(u8[] buf, bytes off) {
+        if (off + 8 > buf.len) return 0;
+        return ((u64) buf[off])
+            | (((u64) buf[off + 1]) << 8)
+            | (((u64) buf[off + 2]) << 16)
+            | (((u64) buf[off + 3]) << 24)
+            | (((u64) buf[off + 4]) << 32)
+            | (((u64) buf[off + 5]) << 40)
+            | (((u64) buf[off + 6]) << 48)
+            | (((u64) buf[off + 7]) << 56);
+    }
+
+    /**
+     * Stores a little-endian 64-bit unsigned integer into `buf` at `off`.
+     *
+     * @param buf destination slice
+     * @param off byte offset
+     * @param v   value to store
+     */
+    private fn storeLe64(u8[] buf, bytes off, u64 v) {
+        if (off + 8 > buf.len) return;
+        buf[off] = (u8) (v & 255);
+        buf[off + 1] = (u8) ((v >> 8) & 255);
+        buf[off + 2] = (u8) ((v >> 16) & 255);
+        buf[off + 3] = (u8) ((v >> 24) & 255);
+        buf[off + 4] = (u8) ((v >> 32) & 255);
+        buf[off + 5] = (u8) ((v >> 40) & 255);
+        buf[off + 6] = (u8) ((v >> 48) & 255);
+        buf[off + 7] = (u8) ((v >> 56) & 255);
+    }
+
+    /**
+     * Rotates a 64-bit unsigned integer right by `bits` (`1..63`).
+     *
+     * @param v    value
+     * @param bits shift count
+     * @return rotated `u64`
+     */
+    private u64 rotr64(u64 v, u32 bits) {
+        u32 s = bits & 63;
+        if (s == 0) return v;
+        u32 inv = (64 - s) & 63;
+        return (v >> s) | (v << inv);
+    }
+
+    /**
+     * BlaMka G mixing step on 16-word slice `v` starting at `base`.
+     *
+     * @param v    working buffer
+     * @param base starting word offset
+     * @param a    first index (`0..15`)
+     * @param b    second index (`0..15`)
+     * @param c    third index (`0..15`)
+     * @param d    fourth index (`0..15`)
+     */
+    private fn mixArgon(u64[] v, bytes base, bytes a, bytes b, bytes c, bytes d) {
+        bytes ia = base + a;
+        bytes ib = base + b;
+        bytes ic = base + c;
+        bytes id = base + d;
+        if (ia >= v.len || ib >= v.len || ic >= v.len || id >= v.len) return;
+        v[ia] = v[ia] + v[ib] + 2 * (v[ia] & 0xffffffff) * (v[ib] & 0xffffffff);
+        v[id] = Argon2id.rotr64(v[id] ^ v[ia], 32);
+        v[ic] = v[ic] + v[id] + 2 * (v[ic] & 0xffffffff) * (v[id] & 0xffffffff);
+        v[ib] = Argon2id.rotr64(v[ib] ^ v[ic], 24);
+        v[ia] = v[ia] + v[ib] + 2 * (v[ia] & 0xffffffff) * (v[ib] & 0xffffffff);
+        v[id] = Argon2id.rotr64(v[id] ^ v[ia], 16);
+        v[ic] = v[ic] + v[id] + 2 * (v[ic] & 0xffffffff) * (v[id] & 0xffffffff);
+        v[ib] = Argon2id.rotr64(v[ib] ^ v[ic], 63);
+    }
+
+    /**
+     * Applies the 16-word Argon2 permutation P at `v[base .. base + 16)`.
+     *
+     * @param v    working buffer
+     * @param base starting word offset
+     */
+    private fn roundP(u64[] v, bytes base) {
+        Argon2id.mixArgon(v, base, 0, 4, 8, 12);
+        Argon2id.mixArgon(v, base, 1, 5, 9, 13);
+        Argon2id.mixArgon(v, base, 2, 6, 10, 14);
+        Argon2id.mixArgon(v, base, 3, 7, 11, 15);
+        Argon2id.mixArgon(v, base, 0, 5, 10, 15);
+        Argon2id.mixArgon(v, base, 1, 6, 11, 12);
+        Argon2id.mixArgon(v, base, 2, 7, 8, 13);
+        Argon2id.mixArgon(v, base, 3, 4, 9, 14);
+    }
+
+    /**
+     * Compresses two 128-word blocks `prev` and `ref` into `next` using Argon2 G.
+     *
+     * @param prev    previous 128-word block
+     * @param prevOff word offset in `prev`
+     * @param ref     reference 128-word block
+     * @param refOff  word offset in `ref`
+     * @param next    destination 128-word block
+     * @param nextOff word offset in `next`
+     * @param withXor true to XOR with existing `next` (passes >= 1)
+     * @param r       128-word scratch buffer
+     * @param tmp     128-word scratch buffer
+     * @param col     16-word column scratch buffer
+     */
+    private fn fillBlock(u64[] prev, bytes prevOff, u64[] ref, bytes refOff, u64[] next, bytes nextOff, bool withXor, u64[] r, u64[] tmp, u64[] col) {
+        if (prevOff + 128 > prev.len || refOff + 128 > ref.len || nextOff + 128 > next.len) return;
+        if (r.len < 128 || tmp.len < 128 || col.len < 16) return;
+
+        for (bytes i : [0, 128]) {
+            bytes pi = prevOff + i;
+            bytes ri = refOff + i;
+            bytes ni = nextOff + i;
+            if (pi < prev.len && ri < ref.len && ni < next.len) {
+                u64 v = prev[pi] ^ ref[ri];
+                r[i] = v;
+                tmp[i] = withXor ? (v ^ next[ni]) : v;
+            }
+        }
+        for (bytes i : [0, 8]) {
+            Argon2id.roundP(r, i * 16);
+        }
+        for (bytes j : [0, 8]) {
+            for (bytes g : [0, 8]) {
+                bytes idx0 = 16 * g + 2 * j;
+                if (idx0 + 1 < 128 && 2 * g + 1 < 16) {
+                    col[2 * g] = r[idx0];
+                    col[2 * g + 1] = r[idx0 + 1];
+                }
+            }
+            Argon2id.roundP(col, 0);
+            for (bytes g : [0, 8]) {
+                bytes idx0 = 16 * g + 2 * j;
+                if (idx0 + 1 < 128 && 2 * g + 1 < 16) {
+                    r[idx0] = col[2 * g];
+                    r[idx0 + 1] = col[2 * g + 1];
+                }
+            }
+        }
+        for (bytes i : [0, 128]) {
+            bytes ni = nextOff + i;
+            if (ni < next.len) {
+                next[ni] = tmp[i] ^ r[i];
+            }
+        }
+    }
+
+    /**
+     * Generates the next 128-word Argon2i pseudo-random address block.
+     *
+     * @param addrBlk  128-word output address block
+     * @param inputBlk 128-word counter input block
+     * @param zeroBlk  128-word zero block
+     * @param r        128-word scratch
+     * @param tmp      128-word scratch
+     * @param col      16-word scratch
+     */
+    private fn nextAddresses(u64[] addrBlk, u64[] inputBlk, u64[] zeroBlk, u64[] r, u64[] tmp, u64[] col) {
+        if (inputBlk.len < 128) return;
+        inputBlk[6] = inputBlk[6] + 1;
+        Argon2id.fillBlock(zeroBlk, 0, inputBlk, 0, addrBlk, 0, false, r, tmp, col);
+        Argon2id.fillBlock(zeroBlk, 0, addrBlk, 0, addrBlk, 0, false, r, tmp, col);
+    }
+
+    /**
+     * RFC 9106 Section 3.4.2 reference block index mapping `indexAlpha`.
+     *
+     * @param laneLen    blocks per lane
+     * @param segLen     blocks per segment (`laneLen / 4`)
+     * @param pass       current pass
+     * @param slice      current slice (`0..3`)
+     * @param index      index within segment
+     * @param pseudoRand 32-bit J1 value
+     * @param sameLane   true when referencing the same lane
+     * @return block index within target lane
+     */
+    private u32 indexAlpha(u32 laneLen, u32 segLen, u32 pass, u32 slice, u32 index, u32 pseudoRand, bool sameLane) {
+        if (laneLen == 0) return 0;
+        u32 refArea = 0;
+        if (pass == 0) {
+            if (slice == 0) {
+                refArea = index - 1;
+            } else if (sameLane) {
+                refArea = slice * segLen + index - 1;
+            } else {
+                refArea = slice * segLen + (index == 0 ? 0xffffffff : 0);
+            }
+        } else {
+            if (sameLane) {
+                refArea = laneLen - segLen + index - 1;
+            } else {
+                refArea = laneLen - segLen + (index == 0 ? 0xffffffff : 0);
+            }
+        }
+        refArea = refArea & 0xffffffff;
+
+        u64 relPos = (u64) (pseudoRand & 0xffffffff);
+        relPos = (relPos * relPos) >> 32;
+        relPos = (u64) refArea - 1 - (((u64) refArea * relPos) >> 32);
+
+        u32 startPos = 0;
+        if (pass != 0) {
+            startPos = (slice == SYNC_POINTS - 1) ? 0 : (slice + 1) * segLen;
+        }
+        return (u32) (((u64) startPos + relPos) % (u64) laneLen);
+    }
+
+    /**
+     * RFC 9106 variable-length BLAKE2b hash `H'(in, outLen)`.
+     *
+     * @param out    destination buffer (`>= outLen`)
+     * @param outLen requested output length in bytes
+     * @param in     input bytes
+     * @return true on success
+     */
+    private bool hPrime(u8[] out, bytes outLen, u8[] in) {
+        if (outLen < 1 || out.len < outLen) return false;
+        array<u8> prefixed = Array(4 + in.len);
+        Argon2id.storeLe32(prefixed.view(), 0, (u32) outLen);
+        for (bytes i : [0, in.len]) {
+            if (4 + i < prefixed.len) prefixed[4 + i] = in[i];
+        }
+        if (outLen <= 64) {
+            return Blake2b.digest(prefixed.view(), outLen, out);
+        }
+        bytes r = (outLen + 31) / 32 - 2;
+        array<u8> v = Array(64);
+        if (!Blake2b.digest(prefixed.view(), 64, v.view())) return false;
+        bytes pos = 0;
+        for (bytes i : [0, 32]) {
+            if (pos + i < out.len) out[pos + i] = v[i];
+        }
+        pos = pos + 32;
+        for (bytes step : [1, r]) {
+            if (!Blake2b.digest(v.view(), 64, v.view())) return false;
+            for (bytes i : [0, 32]) {
+                if (pos + i < out.len) out[pos + i] = v[i];
+            }
+            pos = pos + 32;
+        }
+        bytes last = outLen - 32 * r;
+        array<u8> tail = Array(last);
+        if (!Blake2b.digest(v.view(), last, tail.view())) return false;
+        for (bytes i : [0, last]) {
+            if (pos + i < out.len && i < tail.len) out[pos + i] = tail[i];
+        }
+        Sha256.scrub(v.view());
+        Sha256.scrub(tail.view());
+        return true;
+    }
+
+    /**
+     * Derives an RFC 9106 Argon2id key into `outTag`.
+     *
+     * @param memoryKiB  memory cost in KiB (`>= 8 * lanes`)
+     * @param passes     number of iterations (`>= 1`)
+     * @param lanes      parallelism degree (`>= 1`)
+     * @param password   secret password bytes (`>= 1` byte)
+     * @param salt       unique salt bytes (`>= 8` bytes)
+     * @param secret     optional pepper/secret key bytes (may be empty)
+     * @param associated optional associated data bytes (may be empty)
+     * @param outTag     destination tag slice (`4..1024` bytes)
+     * @return true on success, false on invalid parameters
+     */
+    bool derive(u32 memoryKiB, u32 passes, u32 lanes, u8[] password, u8[] salt, u8[] secret, u8[] associated, u8[] outTag) {
+        if (lanes == 0 || passes == 0 || password.len == 0 || salt.len < SALT_MIN || outTag.len < TAG_MIN || outTag.len > TAG_MAX) {
+            return false;
+        }
+        u32 qDiv = 4 * lanes;
+        if (qDiv == 0) return false;
+        u32 memoryBlocks = qDiv * (memoryKiB / qDiv);
+        if (memoryBlocks < 8 * lanes) return false;
+        u32 segDiv = lanes * SYNC_POINTS;
+        if (segDiv == 0) return false;
+        u32 segLen = memoryBlocks / segDiv;
+        u32 laneLen = segLen * SYNC_POINTS;
+        if (laneLen == 0) return false;
+
+        bytes h0InLen = 24 + 4 + password.len + 4 + salt.len + 4 + secret.len + 4 + associated.len;
+        array<u8> h0In = Array(h0InLen);
+        bytes p = 0;
+        Argon2id.storeLe32(h0In.view(), p, lanes);              p = p + 4;
+        Argon2id.storeLe32(h0In.view(), p, (u32) outTag.len);   p = p + 4;
+        Argon2id.storeLe32(h0In.view(), p, memoryKiB);          p = p + 4;
+        Argon2id.storeLe32(h0In.view(), p, passes);             p = p + 4;
+        Argon2id.storeLe32(h0In.view(), p, VERSION_13);         p = p + 4;
+        Argon2id.storeLe32(h0In.view(), p, TYPE_ID);            p = p + 4;
+        Argon2id.storeLe32(h0In.view(), p, (u32) password.len); p = p + 4;
+        for (bytes i : [0, password.len]) {
+            if (p < h0In.len) { h0In[p] = password[i]; p = p + 1; }
+        }
+        Argon2id.storeLe32(h0In.view(), p, (u32) salt.len); p = p + 4;
+        for (bytes i : [0, salt.len]) {
+            if (p < h0In.len) { h0In[p] = salt[i]; p = p + 1; }
+        }
+        Argon2id.storeLe32(h0In.view(), p, (u32) secret.len); p = p + 4;
+        for (bytes i : [0, secret.len]) {
+            if (p < h0In.len) { h0In[p] = secret[i]; p = p + 1; }
+        }
+        Argon2id.storeLe32(h0In.view(), p, (u32) associated.len); p = p + 4;
+        for (bytes i : [0, associated.len]) {
+            if (p < h0In.len) { h0In[p] = associated[i]; p = p + 1; }
+        }
+
+        array<u8> h0 = Array(64);
+        bool ok = Blake2b.digest(h0In.view(), 64, h0.view());
+        Sha256.scrub(h0In.view());
+        if (!ok) return false;
+
+        array<u64> memory = Array((bytes) memoryBlocks * BLOCK_WORDS);
+        array<u8> seed = Array(72);
+        array<u8> blkBytes = Array(BLOCK_BYTES);
+        for (bytes i : [0, 64]) {
+            if (i < h0.len && i < seed.len) seed[i] = h0[i];
+        }
+
+        for (u32 lane : [0, lanes]) {
+            Argon2id.storeLe32(seed.view(), 64, 0);
+            Argon2id.storeLe32(seed.view(), 68, lane);
+            if (!Argon2id.hPrime(blkBytes.view(), BLOCK_BYTES, seed.view())) return false;
+            bytes off0 = (bytes) (lane * laneLen) * BLOCK_WORDS;
+            for (bytes w : [0, BLOCK_WORDS]) {
+                if (off0 + w < memory.len) memory[off0 + w] = Argon2id.loadLe64(blkBytes.view(), w * 8);
+            }
+
+            Argon2id.storeLe32(seed.view(), 64, 1);
+            if (!Argon2id.hPrime(blkBytes.view(), BLOCK_BYTES, seed.view())) return false;
+            bytes off1 = (bytes) (lane * laneLen + 1) * BLOCK_WORDS;
+            for (bytes w : [0, BLOCK_WORDS]) {
+                if (off1 + w < memory.len) memory[off1 + w] = Argon2id.loadLe64(blkBytes.view(), w * 8);
+            }
+        }
+
+        array<u64> addrBlk = Array(BLOCK_WORDS);
+        array<u64> inputBlk = Array(BLOCK_WORDS);
+        array<u64> zeroBlk = Array(BLOCK_WORDS);
+        array<u64> rScratch = Array(BLOCK_WORDS);
+        array<u64> tmpScratch = Array(BLOCK_WORDS);
+        array<u64> colScratch = Array(16);
+
+        for (u32 pass : [0, passes]) {
+            for (u32 slice : [0, SYNC_POINTS]) {
+                for (u32 lane : [0, lanes]) {
+                    bool dataIndep = (pass == 0 && slice < 2);
+                    for (bytes k : [0, BLOCK_WORDS]) {
+                        addrBlk[k] = 0;
+                        inputBlk[k] = 0;
+                    }
+                    if (dataIndep) {
+                        inputBlk[0] = (u64) pass;
+                        inputBlk[1] = (u64) lane;
+                        inputBlk[2] = (u64) slice;
+                        inputBlk[3] = (u64) memoryBlocks;
+                        inputBlk[4] = (u64) passes;
+                        inputBlk[5] = (u64) TYPE_ID;
+                    }
+                    u32 startIdx = 0;
+                    if (pass == 0 && slice == 0) {
+                        startIdx = 2;
+                        if (dataIndep) {
+                            Argon2id.nextAddresses(addrBlk.view(), inputBlk.view(), zeroBlk.view(), rScratch.view(), tmpScratch.view(), colScratch.view());
+                        }
+                    }
+                    u32 currOff = lane * laneLen + slice * segLen + startIdx;
+                    u32 prevOff = (currOff % laneLen == 0) ? (currOff + laneLen - 1) : (currOff - 1);
+
+                    for (u32 i : [startIdx, segLen]) {
+                        if (currOff % laneLen == 1) {
+                            prevOff = currOff - 1;
+                        }
+                        u64 pseudoRand = 0;
+                        if (dataIndep) {
+                            if (i % 128 == 0) {
+                                Argon2id.nextAddresses(addrBlk.view(), inputBlk.view(), zeroBlk.view(), rScratch.view(), tmpScratch.view(), colScratch.view());
+                            }
+                            bytes aIdx = (bytes) (i % 128);
+                            if (aIdx < addrBlk.len) pseudoRand = addrBlk[aIdx];
+                        } else {
+                            bytes pWord = (bytes) prevOff * BLOCK_WORDS;
+                            if (pWord < memory.len) pseudoRand = memory[pWord];
+                        }
+                        u32 refLane = (u32) ((pseudoRand >> 32) % (u64) lanes);
+                        if (pass == 0 && slice == 0) refLane = lane;
+                        u32 refIdx = Argon2id.indexAlpha(laneLen, segLen, pass, slice, i, (u32) (pseudoRand & 0xffffffff), refLane == lane);
+                        bytes refWordOff = (bytes) (laneLen * refLane + refIdx) * BLOCK_WORDS;
+                        bytes currWordOff = (bytes) currOff * BLOCK_WORDS;
+                        bytes prevWordOff = (bytes) prevOff * BLOCK_WORDS;
+                        Argon2id.fillBlock(memory.view(), prevWordOff, memory.view(), refWordOff, memory.view(), currWordOff, pass != 0, rScratch.view(), tmpScratch.view(), colScratch.view());
+                        currOff = currOff + 1;
+                        prevOff = prevOff + 1;
+                    }
+                }
+            }
+        }
+
+        array<u64> finalBlk = Array(BLOCK_WORDS);
+        bytes last0 = (bytes) (laneLen - 1) * BLOCK_WORDS;
+        for (bytes w : [0, BLOCK_WORDS]) {
+            if (last0 + w < memory.len) finalBlk[w] = memory[last0 + w];
+        }
+        for (u32 lane : [1, lanes]) {
+            bytes lastL = (bytes) (lane * laneLen + laneLen - 1) * BLOCK_WORDS;
+            for (bytes w : [0, BLOCK_WORDS]) {
+                if (lastL + w < memory.len) finalBlk[w] = finalBlk[w] ^ memory[lastL + w];
+            }
+        }
+        for (bytes w : [0, BLOCK_WORDS]) {
+            Argon2id.storeLe64(blkBytes.view(), w * 8, finalBlk[w]);
+        }
+
+        bool res = Argon2id.hPrime(outTag, outTag.len, blkBytes.view());
+        Sha256.scrub(blkBytes.view());
+        Sha256.scrub(seed.view());
+        Sha256.scrub(h0.view());
+        for (bytes i : [0, memory.len]) {
+            memory[i] = 0;
+        }
+        return res;
+    }
+}

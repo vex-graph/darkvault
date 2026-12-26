@@ -1,0 +1,214 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package vex.security.kdf
+
+#import vex.security.hash.Sha256
+
+/**
+ * Pure-Vex RFC 5869 HKDF-SHA256 key extraction and domain-separated expansion.
+ *
+ * Use `Hkdf.derive` (or `extract` + `expand`) to derive independent subkeys
+ * bound to explicit `info` domain labels from shared secrets or master keys.
+ * Raw HMAC-SHA256 stays strictly private inside `Hkdf`.
+ *
+ * How it works: implements RFC 2104 HMAC-SHA256 privately over `Sha256.digest`
+ * and executes HKDF-Extract (`HMAC(salt, ikm)`) and HKDF-Expand (`T(1) || ...`)
+ * while scrubbing all temporary key pads and PRKs before returning.
+ *
+ * Memory, Ownership & `#hotcode`: stateless utility class (no `struct {}`).
+ * Writes into caller-owned `u8[]` slices; allocates bounded temporary work
+ * buffers (not `#hotcode`-safe).
+ *
+ * Scope and Limitations:
+ * - EXTERNAL VALIDATION REQUIRED (`EXTERNAL_AUDIT_REQUIRED == true`): verified
+ *   against RFC 5869 Appendix A.1, pending independent external audit.
+ * - Maximum output length is `MAX_OUTPUT = 255 * 32 = 8160` bytes.
+ *
+ * Example:
+ * ```vex
+ * array<u8> okm = Array(32);
+ * bool ok = Hkdf.derive(salt, ikm, info, okm.view());
+ * ```
+ *
+ * @see vex.security.hash.Sha256
+ * @see vex.security.kdf.Argon2id
+ * @see vex.security.DarkVaultCrypto
+ */
+class Hkdf {
+    /**
+     * Explicit audit gate flag: true until independently audited externally.
+     */
+    #final bool EXTERNAL_AUDIT_REQUIRED = true;
+
+    /**
+     * HKDF-SHA256 pseudorandom key size in bytes (`32`).
+     */
+    #final bytes HASH_SIZE = 32;
+
+    /**
+     * Maximum RFC 5869 HKDF-SHA256 output length in bytes (`8160`).
+     */
+    #final bytes MAX_OUTPUT = 8160;
+
+    /**
+     * Private RFC 2104 HMAC-SHA256 engine backing `extract` and `expand`.
+     *
+     * @param key  secret key bytes
+     * @param data message bytes
+     * @param out  32-byte destination digest
+     */
+    private fn hmacSha256(u8[] key, u8[] data, u8[] out) {
+        if (out.len < HASH_SIZE) return;
+        array<u8> pad = Array(64);
+        if (key.len > 64) {
+            (fn) Sha256.digest(key, pad.view());
+        } else {
+            for (bytes i : [0, key.len]) {
+                if (i < pad.len) pad[i] = key[i];
+            }
+        }
+        array<u8> innerMsg = Array(64 + data.len);
+        for (bytes i : [0, 64]) {
+            if (i < pad.len && i < innerMsg.len) {
+                innerMsg[i] = pad[i] ^ 0x36;
+            }
+        }
+        for (bytes i : [0, data.len]) {
+            if (64 + i < innerMsg.len) {
+                innerMsg[64 + i] = data[i];
+            }
+        }
+        array<u8> innerDigest = Array(32);
+        (fn) Sha256.digest(innerMsg.view(), innerDigest.view());
+
+        array<u8> outerMsg = Array(96);
+        for (bytes i : [0, 64]) {
+            if (i < pad.len && i < outerMsg.len) {
+                outerMsg[i] = pad[i] ^ 0x5c;
+            }
+        }
+        for (bytes i : [0, 32]) {
+            if (64 + i < outerMsg.len && i < innerDigest.len) {
+                outerMsg[64 + i] = innerDigest[i];
+            }
+        }
+        (fn) Sha256.digest(outerMsg.view(), out);
+
+        Sha256.scrub(pad.view());
+        Sha256.scrub(innerMsg.view());
+        Sha256.scrub(innerDigest.view());
+        Sha256.scrub(outerMsg.view());
+    }
+
+    /**
+     * RFC 5869 HKDF-Extract (`PRK = HMAC-SHA256(salt, ikm)`).
+     *
+     * Empty `salt` defaults to 32 zero bytes per RFC 5869 Section 2.2.
+     *
+     * @param salt   optional salt bytes
+     * @param ikm    input keying material
+     * @param outPrk 32-byte destination pseudorandom key
+     * @return true on success, false if `outPrk.len < 32`
+     */
+    bool extract(u8[] salt, u8[] ikm, u8[] outPrk) {
+        if (outPrk.len < HASH_SIZE) return false;
+        if (salt.len == 0) {
+            array<u8> zeroSalt = Array(32);
+            Hkdf.hmacSha256(zeroSalt.view(), ikm, outPrk);
+            return true;
+        }
+        Hkdf.hmacSha256(salt, ikm, outPrk);
+        return true;
+    }
+
+    /**
+     * RFC 5869 HKDF-Expand deriving `outOkm.len` bytes bound to `info`.
+     *
+     * @param prk    32-byte pseudorandom key from `extract`
+     * @param info   context/domain-separation label bytes
+     * @param outOkm destination output keying material (`<= 8160` bytes)
+     * @return true on success, false on short PRK or length over ceiling
+     */
+    bool expand(u8[] prk, u8[] info, u8[] outOkm) {
+        if (prk.len < HASH_SIZE || outOkm.len > MAX_OUTPUT) return false;
+        if (outOkm.len == 0) return true;
+
+        array<u8> t = Array(32);
+        bytes tLen = 0;
+        bytes offset = 0;
+        u8 counter = 1;
+        array<u8> work = Array(32 + info.len + 1);
+
+        while (offset < outOkm.len) {
+            bytes used = 0;
+            for (bytes i : [0, tLen]) {
+                if (i < t.len && used < work.len) {
+                    work[used] = t[i];
+                    used = used + 1;
+                }
+            }
+            for (bytes i : [0, info.len]) {
+                if (used < work.len) {
+                    work[used] = info[i];
+                    used = used + 1;
+                }
+            }
+            if (used < work.len) {
+                work[used] = counter;
+                used = used + 1;
+            }
+            if (used <= work.len) {
+                Hkdf.hmacSha256(prk[0, 32], work[0, used], t.view());
+            }
+            tLen = 32;
+            bytes rem = outOkm.len - offset;
+            bytes take = rem < 32 ? rem : 32;
+            for (bytes i : [0, take]) {
+                if (i < t.len && offset + i < outOkm.len) {
+                    outOkm[offset + i] = t[i];
+                }
+            }
+            offset = offset + take;
+            counter = counter + 1;
+        }
+        Sha256.scrub(work.view());
+        Sha256.scrub(t.view());
+        return true;
+    }
+
+    /**
+     * One-shot RFC 5869 HKDF-SHA256 (`extract` followed by `expand`).
+     *
+     * @param salt   optional salt bytes
+     * @param ikm    input keying material
+     * @param info   context/domain-separation label bytes
+     * @param outOkm destination output keying material (`<= 8160` bytes)
+     * @return true on success
+     */
+    bool derive(u8[] salt, u8[] ikm, u8[] info, u8[] outOkm) {
+        if (outOkm.len > MAX_OUTPUT) return false;
+        array<u8> prk = Array(32);
+        bool ok = Hkdf.extract(salt, ikm, prk.view());
+        if (ok) {
+            ok = Hkdf.expand(prk.view(), info, outOkm);
+        }
+        Sha256.scrub(prk.view());
+        return ok;
+    }
+}

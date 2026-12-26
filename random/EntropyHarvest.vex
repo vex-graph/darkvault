@@ -1,0 +1,225 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package vex.security.random
+
+#import vex.lang.System
+#import vex.security.hash.Blake2b
+#import vex.security.hash.Sha256
+#import vex.security.kdf.Argon2id
+#import vex.security.random.SecureRandom
+
+/**
+ * Pure-Vex defense-in-depth multi-factor entropy harvester and key generator.
+ *
+ * Guarantees a mandatory 32-byte OS `SecureRandom` floor (failing closed if
+ * OS CSPRNG is unavailable) while mixing microarchitectural CPU/cache timing
+ * jitter, monotonic/wall clocks, process identity, host hardware properties,
+ * and caller domain/seasoning bytes through BLAKE2b-512, with optional
+ * Argon2id stretching for deliberate heavy-lock key generation.
+ *
+ * How it works: draws 32 bytes from `SecureRandom.fillBytes`, collects
+ * `jitterRounds` memory-touching timing deltas using `System.monotonicNanos()`,
+ * mixes all tagged inputs into a 64-byte BLAKE2b-512 seed, then either expands
+ * via BLAKE2b (fast mode) or stretches via `Argon2id.derive` (heavy mode) while
+ * scrubbing all intermediate seeds and scratch buffers to zero.
+ *
+ * Memory, Ownership & `#hotcode`: stateless utility class (no `struct {}`).
+ * Writes derived key bytes into caller-owned `u8[]` slices; allocates bounded
+ * scratch arrays in the active arena (not `#hotcode`-safe).
+ *
+ * Scope and Limitations:
+ * - EXTERNAL VALIDATION REQUIRED (`EXTERNAL_AUDIT_REQUIRED == true`): pending
+ *   independent external security audit.
+ * - Requested `outKey.len` must lie in `[KEY_MIN, KEY_MAX]` (`16..64` bytes).
+ * - Fails closed if `SecureRandom.fillBytes` fails.
+ *
+ * Example:
+ * ```vex
+ * array<u8> key = Array(32);
+ * bool ok = EntropyHarvest.deriveFast(64, domain, seasoning, key.view());
+ * ```
+ *
+ * @see vex.security.random.SecureRandom
+ * @see vex.security.hash.Blake2b
+ * @see vex.security.kdf.Argon2id
+ * @see vex.security.DarkVaultCrypto
+ */
+class EntropyHarvest {
+    /**
+     * Explicit audit gate flag: true until independently audited externally.
+     */
+    #final bool EXTERNAL_AUDIT_REQUIRED = true;
+
+    #final bytes KEY_MIN = 16;
+    #final bytes KEY_DEFAULT = 32;
+    #final bytes KEY_MAX = 64;
+    #final u32 JITTER_DEFAULT = 64;
+    #final u32 JITTER_MIN = 8;
+    #final u32 JITTER_MAX = 4096;
+
+    /**
+     * Stores a little-endian 64-bit unsigned integer into `buf` at `off`.
+     *
+     * @param buf destination slice
+     * @param off byte offset
+     * @param v   value to store
+     */
+    private fn storeLe64(u8[] buf, bytes off, u64 v) {
+        if (off + 8 > buf.len) return;
+        buf[off] = (u8) (v & 255);
+        buf[off + 1] = (u8) ((v >> 8) & 255);
+        buf[off + 2] = (u8) ((v >> 16) & 255);
+        buf[off + 3] = (u8) ((v >> 24) & 255);
+        buf[off + 4] = (u8) ((v >> 32) & 255);
+        buf[off + 5] = (u8) ((v >> 40) & 255);
+        buf[off + 6] = (u8) ((v >> 48) & 255);
+        buf[off + 7] = (u8) ((v >> 56) & 255);
+    }
+
+    /**
+     * Harvests OS CSPRNG, timing jitter, host metadata, and caller inputs into a
+     * 64-byte BLAKE2b-512 seed.
+     *
+     * @param jitterRounds timing jitter rounds (`8..4096`)
+     * @param domain       optional domain bytes
+     * @param seasoning    optional caller seasoning bytes
+     * @param outSeed64    64-byte destination seed
+     * @return `true` on success, `false` if OS CSPRNG fails
+     */
+    private bool harvestSeed64(u32 jitterRounds, u8[] domain, u8[] seasoning, u8[] outSeed64) {
+        if (outSeed64.len < 64) return false;
+        u32 rounds = jitterRounds;
+        if (rounds < JITTER_MIN) rounds = JITTER_MIN;
+        if (rounds > JITTER_MAX) rounds = JITTER_MAX;
+        array<u8> osFloor = Array(32);
+        if (!SecureRandom.fillBytes(osFloor.view())) {
+            Sha256.scrub(osFloor.view());
+            return false;
+        }
+        array<u64> scratch = Array(64);
+        for (bytes i : [0, 64]) {
+            scratch[i] = (((u64) i) * 0x9e3779b97f4a7c15) ^ System.monotonicNanos();
+        }
+        u64 acc = 0x243f6a8885a308d3;
+        bytes jitterBytes = ((bytes) rounds) * 16;
+        bytes metaBytes = 32 + 56 + 512 + jitterBytes + domain.len + seasoning.len;
+        array<u8> pool = Array(metaBytes);
+        bytes pos = 0;
+        for (bytes i : [0, 32]) {
+            pool[pos + i] = osFloor[i];
+        }
+        pos = pos + 32;
+        storeLe64(pool.view(), pos, (u64) System.pid());
+        storeLe64(pool.view(), pos + 8, (u64) System.cpuCount());
+        storeLe64(pool.view(), pos + 16, (u64) System.pageSize());
+        storeLe64(pool.view(), pos + 24, System.monotonicNanos());
+        storeLe64(pool.view(), pos + 32, System.wallClockNanos());
+        storeLe64(pool.view(), pos + 40, (u64) System.currentTimeMillis());
+        storeLe64(pool.view(), pos + 48, SecureRandom.nextU64());
+        pos = pos + 56;
+        for (u32 r : [0, rounds]) {
+            u64 t0 = System.monotonicNanos();
+            for (bytes j : [0, 64]) {
+                bytes idx = (bytes) ((acc + ((u64) j) + ((u64) r)) & 63);
+                u64 v = scratch[idx];
+                v = (v << 13) | (v >> 51);
+                v = v ^ (acc + 0x517cc1b727220a95);
+                scratch[idx] = v;
+                acc = acc ^ v;
+            }
+            u64 t1 = System.monotonicNanos();
+            storeLe64(pool.view(), pos, t1 - t0);
+            storeLe64(pool.view(), pos + 8, t1);
+            pos = pos + 16;
+        }
+        for (bytes i : [0, 64]) {
+            storeLe64(pool.view(), pos + i * 8, scratch[i]);
+            scratch[i] = 0;
+        }
+        pos = pos + 512;
+        for (bytes i : [0, domain.len]) {
+            if (pos + i < pool.len) pool[pos + i] = domain[i];
+        }
+        pos = pos + domain.len;
+        for (bytes i : [0, seasoning.len]) {
+            if (pos + i < pool.len) pool[pos + i] = seasoning[i];
+        }
+        bool ok = Blake2b.digest(pool.view(), 64, outSeed64);
+        Sha256.scrub(osFloor.view());
+        Sha256.scrub(pool.view());
+        return ok;
+    }
+
+    /**
+     * Derives a key (`16..64` bytes) in fast mode (OS CSPRNG + jitter + BLAKE2b-512).
+     *
+     * @param jitterRounds timing jitter rounds (`8..4096`)
+     * @param domain       optional domain separation bytes
+     * @param seasoning    optional caller seasoning bytes
+     * @param outKey       destination key buffer (`16..64` bytes)
+     * @return `true` on success, `false` on invalid length or CSPRNG failure
+     */
+    bool deriveFast(u32 jitterRounds, u8[] domain, u8[] seasoning, u8[] outKey) {
+        if (outKey.len < KEY_MIN || outKey.len > KEY_MAX) return false;
+        array<u8> seed64 = Array(64);
+        if (!harvestSeed64(jitterRounds, domain, seasoning, seed64.view())) {
+            Sha256.scrub(seed64.view());
+            return false;
+        }
+        bool ok = Blake2b.digest(seed64.view(), outKey.len, outKey);
+        Sha256.scrub(seed64.view());
+        if (!ok) Sha256.scrub(outKey);
+        return ok;
+    }
+
+    /**
+     * Derives a key (`16..64` bytes) in heavy physical-lock mode with Argon2id stretching.
+     *
+     * @param jitterRounds   timing jitter rounds (`8..4096`)
+     * @param argonMemoryKiB Argon2id memory cost in KiB (`>= 8 * argonLanes`)
+     * @param argonPasses    Argon2id iteration passes (`>= 1`)
+     * @param argonLanes     Argon2id parallelism lanes (`>= 1`)
+     * @param domain         optional domain separation bytes
+     * @param seasoning      optional caller seasoning bytes
+     * @param outKey         destination key buffer (`16..64` bytes)
+     * @return `true` on success, `false` on invalid params or CSPRNG/Argon2 failure
+     */
+    bool deriveHeavy(u32 jitterRounds, u32 argonMemoryKiB, u32 argonPasses, u32 argonLanes, u8[] domain, u8[] seasoning, u8[] outKey) {
+        if (outKey.len < KEY_MIN || outKey.len > KEY_MAX) return false;
+        array<u8> seed64 = Array(64);
+        if (!harvestSeed64(jitterRounds, domain, seasoning, seed64.view())) {
+            Sha256.scrub(seed64.view());
+            return false;
+        }
+        array<u8> empty = Array(1);
+        bool ok = Argon2id.derive(
+            argonMemoryKiB,
+            argonPasses,
+            argonLanes,
+            seed64[0, 32],
+            seed64[32, 64],
+            empty[0, 0],
+            domain,
+            outKey
+        );
+        Sha256.scrub(seed64.view());
+        if (!ok) Sha256.scrub(outKey);
+        return ok;
+    }
+}

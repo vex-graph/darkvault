@@ -1,0 +1,194 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package vex.security.random
+
+#import vex.lang.System
+
+/**
+ * Cryptographically secure OS-backed random generator (CSPRNG).
+ *
+ * Use `SecureRandom` for keys, nonces, salts, session tokens, and unbiased
+ * security-sensitive draws. Use `vex.structures.Random` instead when you need
+ * a fast, seedable, reproducible stream for simulations or procedural content.
+ *
+ * How it works: delegates directly through `vex.lang.System` (`System.randomBytes`
+ * and `System.randomU64`) bindings to `arc4random_buf` on macOS, `getrandom` on
+ * Linux, and `BCryptGenRandom` on Windows. `nextRange(bound)` uses rejection
+ * sampling (`threshold = (0 - bound) % bound`) to eliminate modulo bias across
+ * `2^64`. `nextDouble` and `nextFloat` shift away low bits to produce exact
+ * 53-bit and 24-bit IEEE-754 significands in `[0.0, 1.0)`.
+ *
+ * Memory, Ownership & `#hotcode`: stateless utility class -- every method
+ * operates in place or on registers with zero arena allocations (`#hotcode`-safe).
+ * Never instantiated or deconstructed.
+ *
+ * Scope and Limitations:
+ * - Delegates to `vex.lang.System` with zero C shim files on all supported OSes.
+ * - Fails closed on OS entropy errors (`fillBytes` returns `false`, `nextU64`
+ *   returns `0`), except `nextRange(bound)` with `bound > 1` will loop until
+ *   the CSPRNG yields a value `>= threshold`.
+ * - `encodeHex` returns `false` without partial writes if `outHex.len < src.len * 2`;
+ *   only the first `src.len * 2` bytes of `outHex` are written.
+ * - Cannot be seeded for deterministic replay (use `vex.structures.Random`
+ *   for reproducible streams).
+ *
+ * Example:
+ * ```vex
+ * array<u8> key = Array(32);
+ * bool ok = SecureRandom.fillBytes(key.view());
+ * u64 token = SecureRandom.nextU64();
+ * u64 roll = SecureRandom.nextRange(6);
+ * ```
+ *
+ * @see vex.structures.Random
+ * @see vex.security.random.EntropyHarvest
+ * @see vex.security.DarkVault
+ */
+class SecureRandom {
+    /**
+     * Fills `out` with cryptographically secure random bytes from the host OS CSPRNG.
+     *
+     * Runs in O(out.len) time with zero allocations.
+     *
+     * @param out destination byte slice to overwrite with OS entropy
+     * @return true when all bytes were filled, or false if the OS CSPRNG failed
+     */
+    bool fillBytes(u8[] out) {
+        return System.randomBytes(out);
+    }
+
+    /**
+     * Draws a cryptographically secure 64-bit unsigned integer.
+     *
+     * Runs in O(1) time using the host OS CSPRNG via `vex.lang.System`.
+     *
+     * @return 64-bit OS-random unsigned integer
+     */
+    u64 nextU64() {
+        return System.randomU64();
+    }
+
+    /**
+     * Draws a cryptographically secure 32-bit unsigned integer.
+     *
+     * Runs in O(1) time using the host OS CSPRNG via `vex.lang.System`.
+     *
+     * @return 32-bit OS-random unsigned integer
+     */
+    u32 nextU32() {
+        return (u32) System.randomU64();
+    }
+
+    /**
+     * Draws a cryptographically secure 32-bit signed integer.
+     *
+     * Runs in O(1) time using the host OS CSPRNG via `vex.lang.System`.
+     *
+     * @return 32-bit OS-random signed integer
+     */
+    i32 nextInt() {
+        return (i32) System.randomU64();
+    }
+
+    /**
+     * Draws an unbiased uniform unsigned integer in `[0, bound)` using rejection
+     * sampling to eliminate modulo bias.
+     *
+     * Returns `0` when `bound <= 1`. Runs in expected O(1) time using `vex.lang.System`.
+     *
+     * @param bound exclusive upper bound
+     * @return unbiased integer in `[0, bound)`, or `0` when `bound <= 1`
+     */
+    u64 nextRange(u64 bound) {
+        if (bound <= 1) {
+            return 0;
+        }
+        u64 threshold = (0 - bound) % bound;
+        while (true) {
+            u64 r = System.randomU64();
+            if (r >= threshold) {
+                return r % bound;
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * Draws a cryptographically secure uniform double in `[0.0, 1.0)` with 53
+     * bits of significand entropy.
+     *
+     * Runs in O(1) time using `vex.lang.System`.
+     *
+     * @return uniform f64 in `[0.0, 1.0)`
+     */
+    f64 nextDouble() {
+        u64 bits = System.randomU64() >> 11;
+        return (f64) bits / 9007199254740992.0d;
+    }
+
+    /**
+     * Draws a cryptographically secure uniform float in `[0.0, 1.0)` with 24
+     * bits of significand entropy.
+     *
+     * Runs in O(1) time using `vex.lang.System`.
+     *
+     * @return uniform f32 in `[0.0, 1.0)`
+     */
+    f32 nextFloat() {
+        u64 bits = System.randomU64() >> 40;
+        return (f32) ((f64) bits / 16777216.0d);
+    }
+
+    /**
+     * Draws a cryptographically secure unbiased boolean.
+     *
+     * Runs in O(1) time using `vex.lang.System`.
+     *
+     * @return true or false with equal probability
+     */
+    bool nextBool() {
+        u64 bit = System.randomU64() & 1;
+        return bit != 0;
+    }
+
+    /**
+     * Encodes `src` bytes as lowercase ASCII hexadecimal into `outHex`.
+     *
+     * Requires `outHex.len >= src.len * 2`. Runs in O(src.len) time with zero
+     * allocations (`#hotcode`-safe).
+     *
+     * @param src    input raw bytes
+     * @param outHex destination slice receiving two lowercase hex bytes per input byte
+     * @return true when encoded, or false if `outHex` is too small
+     */
+    #hotcode
+    bool encodeHex(u8[] src, u8[] outHex) {
+        if (outHex.len < src.len * 2) {
+            return false;
+        }
+        for (bytes i = 0; i < src.len; i++) {
+            u8 b = src[i];
+            u8 hi = (b >> 4) & 0x0F;
+            u8 lo = b & 0x0F;
+            outHex[i * 2] = hi < 10 ? 48 + hi : 87 + hi;
+            outHex[i * 2 + 1] = lo < 10 ? 48 + lo : 87 + lo;
+        }
+        return true;
+    }
+}
