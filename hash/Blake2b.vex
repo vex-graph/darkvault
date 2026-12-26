@@ -1,0 +1,300 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package vex.security.hash
+
+#import vex.security.hash.Sha256
+
+/**
+ * Pure-Vex RFC 7693 BLAKE2b cryptographic hash and keyed MAC.
+ *
+ * Use `Blake2b.digest` for fast unkeyed 1..64-byte cryptographic digests and
+ * `Blake2b.keyed` for keyed BLAKE2b MACs (also backing `Argon2id`, `VexOtp`,
+ * and `EntropyHarvest`).
+ *
+ * How it works: implements the 12-round 64-bit ARX BLAKE2b compression
+ * function directly in Vex over 128-byte blocks with a 128-bit byte counter
+ * and scrubs internal block buffers before returning.
+ *
+ * Memory, Ownership & `#hotcode`: stateless utility class (no `struct {}`).
+ * Writes into caller-owned `u8[]` slices; allocates small fixed scratch arrays
+ * in the active arena (not `#hotcode`-safe).
+ *
+ * Scope and Limitations:
+ * - EXTERNAL VALIDATION REQUIRED (`EXTERNAL_AUDIT_REQUIRED == true`): verified
+ *   against RFC 7693 vectors, pending independent external audit.
+ * - Digest length and key length must each lie in `1..64` (`0` key for unkeyed).
+ *
+ * Example:
+ * ```vex
+ * array<u8> msg = Array(3);
+ * array<u8> out = Array(64);
+ * bool ok = Blake2b.digest(msg.view(), 64, out.view());
+ * ```
+ *
+ * @see vex.security.hash.Sha256
+ * @see vex.security.kdf.Argon2id
+ * @see vex.security.DarkVaultCrypto
+ */
+class Blake2b {
+    /**
+     * Explicit audit gate flag: true until independently audited externally.
+     */
+    #final bool EXTERNAL_AUDIT_REQUIRED = true;
+
+    /**
+     * Maximum BLAKE2b digest and key size in bytes (`64`).
+     */
+    #final bytes MAX_DIGEST_SIZE = 64;
+
+    /**
+     * BLAKE2b internal block size in bytes (`128`).
+     */
+    #final bytes BLOCK_SIZE = 128;
+
+    /**
+     * Rotates a 64-bit unsigned integer right by `n` bits (`1..63`).
+     *
+     * @param x value
+     * @param n shift amount
+     * @return rotated `u64`
+     */
+    private u64 rotr64(u64 x, u32 n) {
+        u32 s = n & 63;
+        if (s == 0) return x;
+        u32 inv = (64 - s) & 63;
+        return (x >> s) | (x << inv);
+    }
+
+    /**
+     * BLAKE2b G mixing function operating on 16-word state `v`.
+     *
+     * @param v 16-word working vector
+     * @param a first index
+     * @param b second index
+     * @param c third index
+     * @param d fourth index
+     * @param x first message word
+     * @param y second message word
+     */
+    private fn mix(u64[] v, bytes a, bytes b, bytes c, bytes d, u64 x, u64 y) {
+        if (v.len < 16 || a >= 16 || b >= 16 || c >= 16 || d >= 16) return;
+        v[a] = v[a] + v[b] + x;
+        v[d] = Blake2b.rotr64(v[d] ^ v[a], 32);
+        v[c] = v[c] + v[d];
+        v[b] = Blake2b.rotr64(v[b] ^ v[c], 24);
+        v[a] = v[a] + v[b] + y;
+        v[d] = Blake2b.rotr64(v[d] ^ v[a], 16);
+        v[c] = v[c] + v[d];
+        v[b] = Blake2b.rotr64(v[b] ^ v[c], 63);
+    }
+
+    /**
+     * Returns the 8-word RFC 7693 BLAKE2b IV.
+     *
+     * @return 8-word IV array
+     */
+    private array<u64> ivTable() {
+        array<u64> iv = Array(8);
+        iv[0] = 0x6a09e667f3bcc908; iv[1] = 0xbb67ae8584caa73b;
+        iv[2] = 0x3c6ef372fe94f82b; iv[3] = 0xa54ff53a5f1d36f1;
+        iv[4] = 0x510e527fade682d1; iv[5] = 0x9b05688c2b3e6c1f;
+        iv[6] = 0x1f83d9abfb41bd6b; iv[7] = 0x5be0cd19137e2179;
+        return iv;
+    }
+
+    /**
+     * Returns the flattened 12x16 RFC 7693 BLAKE2b sigma permutation table.
+     *
+     * @return 192-byte sigma schedule
+     */
+    private array<u8> sigmaTable() {
+        array<u8> s = Array(192);
+        s[0]=0; s[1]=1; s[2]=2; s[3]=3; s[4]=4; s[5]=5; s[6]=6; s[7]=7; s[8]=8; s[9]=9; s[10]=10; s[11]=11; s[12]=12; s[13]=13; s[14]=14; s[15]=15;
+        s[16]=14; s[17]=10; s[18]=4; s[19]=8; s[20]=9; s[21]=15; s[22]=13; s[23]=6; s[24]=1; s[25]=12; s[26]=0; s[27]=2; s[28]=11; s[29]=7; s[30]=5; s[31]=3;
+        s[32]=11; s[33]=8; s[34]=12; s[35]=0; s[36]=5; s[37]=2; s[38]=15; s[39]=13; s[40]=10; s[41]=14; s[42]=3; s[43]=6; s[44]=7; s[45]=1; s[46]=9; s[47]=4;
+        s[48]=7; s[49]=9; s[50]=3; s[51]=1; s[52]=13; s[53]=12; s[54]=11; s[55]=14; s[56]=2; s[57]=6; s[58]=5; s[59]=10; s[60]=4; s[61]=0; s[62]=15; s[63]=8;
+        s[64]=9; s[65]=0; s[66]=5; s[67]=7; s[68]=2; s[69]=4; s[70]=10; s[71]=15; s[72]=14; s[73]=1; s[74]=11; s[75]=12; s[76]=6; s[77]=8; s[78]=3; s[79]=13;
+        s[80]=2; s[81]=12; s[82]=6; s[83]=10; s[84]=0; s[85]=11; s[86]=8; s[87]=3; s[88]=4; s[89]=13; s[90]=7; s[91]=5; s[92]=15; s[93]=14; s[94]=1; s[95]=9;
+        s[96]=12; s[97]=5; s[98]=1; s[99]=15; s[100]=14; s[101]=13; s[102]=4; s[103]=10; s[104]=0; s[105]=7; s[106]=6; s[107]=3; s[108]=9; s[109]=2; s[110]=8; s[111]=11;
+        s[112]=13; s[113]=11; s[114]=7; s[115]=14; s[116]=12; s[117]=1; s[118]=3; s[119]=9; s[120]=5; s[121]=0; s[122]=15; s[123]=4; s[124]=8; s[125]=6; s[126]=2; s[127]=10;
+        s[128]=6; s[129]=15; s[130]=14; s[131]=9; s[132]=11; s[133]=3; s[134]=0; s[135]=8; s[136]=12; s[137]=2; s[138]=13; s[139]=7; s[140]=1; s[141]=4; s[142]=10; s[143]=5;
+        s[144]=10; s[145]=2; s[146]=8; s[147]=4; s[148]=7; s[149]=6; s[150]=1; s[151]=5; s[152]=15; s[153]=11; s[154]=9; s[155]=14; s[156]=3; s[157]=12; s[158]=13; s[159]=0;
+        s[160]=0; s[161]=1; s[162]=2; s[163]=3; s[164]=4; s[165]=5; s[166]=6; s[167]=7; s[168]=8; s[169]=9; s[170]=10; s[171]=11; s[172]=12; s[173]=13; s[174]=14; s[175]=15;
+        s[176]=14; s[177]=10; s[178]=4; s[179]=8; s[180]=9; s[181]=15; s[182]=13; s[183]=6; s[184]=1; s[185]=12; s[186]=0; s[187]=2; s[188]=11; s[189]=7; s[190]=5; s[191]=3;
+        return s;
+    }
+
+    /**
+     * Compresses one 128-byte BLAKE2b block into `h[0..7]`.
+     *
+     * @param h     8-word hash state
+     * @param iv    8-word IV
+     * @param sigma 192-byte sigma schedule
+     * @param m     16-word message scratch
+     * @param v     16-word working vector scratch
+     * @param block 128-byte input block
+     * @param t0    low 64 bits of byte counter
+     * @param t1    high 64 bits of byte counter
+     * @param last  true on final block
+     */
+    private fn compress(u64[] h, u64[] iv, u8[] sigma, u64[] m, u64[] v, u8[] block, u64 t0, u64 t1, bool last) {
+        if (h.len < 8 || iv.len < 8 || sigma.len < 192 || m.len < 16 || v.len < 16 || block.len < 128) return;
+        for (bytes i : [0, 16]) {
+            u64 word = 0;
+            for (bytes j : [0, 8]) {
+                word = word | (((u64) block[i * 8 + j]) << (j * 8));
+            }
+            m[i] = word;
+        }
+        for (bytes i : [0, 8]) {
+            v[i] = h[i];
+            v[i + 8] = iv[i];
+        }
+        v[12] = v[12] ^ t0;
+        v[13] = v[13] ^ t1;
+        if (last) {
+            v[14] = ~v[14];
+        }
+        for (bytes r : [0, 12]) {
+            bytes b = r * 16;
+            bytes s0 = (bytes) sigma[b];       bytes s1 = (bytes) sigma[b + 1];
+            bytes s2 = (bytes) sigma[b + 2];   bytes s3 = (bytes) sigma[b + 3];
+            bytes s4 = (bytes) sigma[b + 4];   bytes s5 = (bytes) sigma[b + 5];
+            bytes s6 = (bytes) sigma[b + 6];   bytes s7 = (bytes) sigma[b + 7];
+            bytes s8 = (bytes) sigma[b + 8];   bytes s9 = (bytes) sigma[b + 9];
+            bytes s10 = (bytes) sigma[b + 10]; bytes s11 = (bytes) sigma[b + 11];
+            bytes s12 = (bytes) sigma[b + 12]; bytes s13 = (bytes) sigma[b + 13];
+            bytes s14 = (bytes) sigma[b + 14]; bytes s15 = (bytes) sigma[b + 15];
+            if (s0 < 16 && s1 < 16) Blake2b.mix(v, 0, 4, 8, 12, m[s0], m[s1]);
+            if (s2 < 16 && s3 < 16) Blake2b.mix(v, 1, 5, 9, 13, m[s2], m[s3]);
+            if (s4 < 16 && s5 < 16) Blake2b.mix(v, 2, 6, 10, 14, m[s4], m[s5]);
+            if (s6 < 16 && s7 < 16) Blake2b.mix(v, 3, 7, 11, 15, m[s6], m[s7]);
+            if (s8 < 16 && s9 < 16) Blake2b.mix(v, 0, 5, 10, 15, m[s8], m[s9]);
+            if (s10 < 16 && s11 < 16) Blake2b.mix(v, 1, 6, 11, 12, m[s10], m[s11]);
+            if (s12 < 16 && s13 < 16) Blake2b.mix(v, 2, 7, 8, 13, m[s12], m[s13]);
+            if (s14 < 16 && s15 < 16) Blake2b.mix(v, 3, 4, 9, 14, m[s14], m[s15]);
+        }
+        for (bytes i : [0, 8]) {
+            h[i] = h[i] ^ v[i] ^ v[i + 8];
+        }
+    }
+
+    /**
+     * Computes a keyed or unkeyed RFC 7693 BLAKE2b digest of `outLen` bytes (`1..64`).
+     *
+     * @param key       optional MAC key (`0..64` bytes; empty for unkeyed hash)
+     * @param data      input message bytes
+     * @param outLen    requested digest length (`1..64`)
+     * @param outDigest destination slice (must have length `>= outLen`)
+     * @return true on success, false on invalid length
+     */
+    bool keyed(u8[] key, u8[] data, bytes outLen, u8[] outDigest) {
+        if (outLen < 1 || outLen > MAX_DIGEST_SIZE || key.len > MAX_DIGEST_SIZE || outDigest.len < outLen) {
+            return false;
+        }
+        array<u64> iv = Blake2b.ivTable();
+        if (iv.len < 8) return false;
+        array<u64> h = Array(8);
+        for (bytes i : [0, 8]) {
+            h[i] = iv[i];
+        }
+        h[0] = h[0] ^ 0x01010000 ^ (((u64) key.len) << 8) ^ (u64) outLen;
+
+        array<u8> sigma = Blake2b.sigmaTable();
+        array<u64> m = Array(16);
+        array<u64> v = Array(16);
+        array<u8> buf = Array(128);
+        bytes used = 0;
+        u64 t0 = 0;
+        u64 t1 = 0;
+
+        if (key.len > 0) {
+            for (bytes i : [0, key.len]) {
+                if (i < buf.len) buf[i] = key[i];
+            }
+            used = 128;
+        }
+
+        bytes off = 0;
+        bytes rem = data.len;
+        if (rem > 0 && used + rem > 128) {
+            bytes take = 128 - used;
+            for (bytes i : [0, take]) {
+                if (used + i < buf.len && off + i < data.len) {
+                    buf[used + i] = data[off + i];
+                }
+            }
+            t0 = t0 + 128;
+            if (t0 < 128) t1 = t1 + 1;
+            Blake2b.compress(h.view(), iv.view(), sigma.view(), m.view(), v.view(), buf.view(), t0, t1, false);
+            used = 0;
+            off = off + take;
+            rem = rem - take;
+
+            while (rem > 128) {
+                for (bytes i : [0, 128]) {
+                    if (i < buf.len && off + i < data.len) {
+                        buf[i] = data[off + i];
+                    }
+                }
+                t0 = t0 + 128;
+                if (t0 < 128) t1 = t1 + 1;
+                Blake2b.compress(h.view(), iv.view(), sigma.view(), m.view(), v.view(), buf.view(), t0, t1, false);
+                off = off + 128;
+                rem = rem - 128;
+            }
+        }
+
+        for (bytes i : [0, rem]) {
+            if (used + i < buf.len && off + i < data.len) {
+                buf[used + i] = data[off + i];
+            }
+        }
+        used = used + rem;
+        t0 = t0 + (u64) used;
+        if (t0 < (u64) used) t1 = t1 + 1;
+        for (bytes i : [used, 128]) {
+            if (i < buf.len) buf[i] = 0;
+        }
+        Blake2b.compress(h.view(), iv.view(), sigma.view(), m.view(), v.view(), buf.view(), t0, t1, true);
+
+        for (bytes i : [0, outLen]) {
+            bytes wi = i / 8;
+            bytes shift = (i % 8) * 8;
+            if (wi < h.len && i < outDigest.len) {
+                outDigest[i] = (u8) ((h[wi] >> shift) & 255);
+            }
+        }
+        Sha256.scrub(buf.view());
+        return true;
+    }
+
+    /**
+     * Computes an unkeyed RFC 7693 BLAKE2b digest of `outLen` bytes (`1..64`).
+     *
+     * @param data      input message bytes
+     * @param outLen    requested digest length (`1..64`)
+     * @param outDigest destination slice (must have length `>= outLen`)
+     * @return true on success
+     */
+    bool digest(u8[] data, bytes outLen, u8[] outDigest) {
+        array<u8> noKey = Array(0);
+        return Blake2b.keyed(noKey.view(), data, outLen, outDigest);
+    }
+}
