@@ -1,0 +1,307 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package vex.security
+
+#import vex.security.aead.ChaCha20Poly1305
+#import vex.security.hash.Blake2b
+#import vex.security.hash.Sha256
+#import vex.security.kdf.Argon2id
+#import vex.security.kdf.Hkdf
+#import vex.security.kx.X25519
+#import vex.security.random.EntropyHarvest
+#import vex.security.sign.Ed25519
+#import vex.security.vault.VexFrame
+
+/**
+ * Pure-Vex umbrella facade over the `vex.security.*` darkvault cryptography
+ * suite.
+ *
+ * Use `DarkVaultCrypto` when you want a single convenience import covering
+ * hashing (`Sha256`, `Blake2b`), key derivation (`Hkdf`, `Argon2id`),
+ * authenticated encryption (`ChaCha20Poly1305`, `VexFrame`), key exchange
+ * (`X25519`), digital signatures (`Ed25519`), and entropy harvesting
+ * (`EntropyHarvest`). Import the specific `vex.security.<domain>.*` classes
+ * directly for finer dependency boundaries or stateful vault objects
+ * (`VexKeyslotTable`, `VexOtp`, `VexBurnBook`).
+ *
+ * How it works: every method delegates directly to its owning pure-Vex class
+ * under `vex.security.{hash,kdf,aead,kx,sign,random,vault}` with zero C
+ * shims. Raw unauthenticated primitives (ChaCha20, Poly1305, HMAC) remain
+ * strictly private inside their owning modules.
+ *
+ * Memory, Ownership & `#hotcode`: stateless facade class (no `struct {}`).
+ * All outputs write into caller-owned `u8[]` slices.
+ *
+ * Scope and Limitations:
+ * - EXTERNAL VALIDATION REQUIRED (`EXTERNAL_AUDIT_REQUIRED == true`): every
+ *   primitive is verified against official NIST / RFC test vectors, but has
+ *   NOT yet undergone an independent third-party cryptographic audit.
+ * - For production TLS 1.3 transport, continue using `vex.net.Tls` until the
+ *   pure-Vex darkvault suite completes external validation.
+ *
+ * Example:
+ * ```vex
+ * array<u8> digest = Array(32);
+ * bool ok = DarkVaultCrypto.sha256(msg, digest.view());
+ * ```
+ *
+ * @see vex.security.hash.Sha256
+ * @see vex.security.hash.Blake2b
+ * @see vex.security.kdf.Hkdf
+ * @see vex.security.kdf.Argon2id
+ * @see vex.security.aead.ChaCha20Poly1305
+ * @see vex.security.kx.X25519
+ * @see vex.security.sign.Ed25519
+ * @see vex.security.vault.VexFrame
+ * @see vex.security.vault.VexKeyslotTable
+ * @see vex.security.vault.VexOtp
+ * @see vex.security.vault.VexBurnBook
+ * @see vex.security.random.EntropyHarvest
+ */
+class DarkVaultCrypto {
+    /**
+     * Explicit audit gate flag: true until independently audited externally.
+     */
+    #final bool EXTERNAL_AUDIT_REQUIRED = true;
+
+    #final bytes SHA256_SIZE = 32;
+    #final bytes BLAKE2B_MAX_SIZE = 64;
+    #final bytes AEAD_KEY_SIZE = 32;
+    #final bytes AEAD_NONCE_SIZE = 12;
+    #final bytes AEAD_TAG_SIZE = 16;
+    #final bytes X25519_KEY_SIZE = 32;
+    #final bytes ED25519_SEED_SIZE = 32;
+    #final bytes ED25519_PUBLIC_KEY_SIZE = 32;
+    #final bytes ED25519_SIGNATURE_SIZE = 64;
+
+    /**
+     * Compares two byte slices in constant time.
+     *
+     * @param a first slice
+     * @param b second slice
+     * @return `true` when lengths and all bytes match
+     */
+    bool constantTimeEquals(u8[] a, u8[] b) {
+        return Sha256.constantTimeEquals(a, b);
+    }
+
+    /**
+     * Overwrites every byte of `buf` with zero.
+     *
+     * @param buf buffer to scrub
+     */
+    fn scrub(u8[] buf) {
+        Sha256.scrub(buf);
+    }
+
+    /**
+     * Computes FIPS 180-4 SHA-256 of `data` into 32-byte `out`.
+     *
+     * @param data input bytes
+     * @param out  32-byte destination digest
+     * @return `true` on success
+     */
+    bool sha256(u8[] data, u8[] out) {
+        return Sha256.digest(data, out);
+    }
+
+    /**
+     * Computes unkeyed RFC 7693 BLAKE2b of `data` with length `outLen` (`1..64`).
+     *
+     * @param data   input bytes
+     * @param outLen digest length in bytes
+     * @param out    destination slice
+     * @return `true` on success
+     */
+    bool blake2b(u8[] data, bytes outLen, u8[] out) {
+        return Blake2b.digest(data, outLen, out);
+    }
+
+    /**
+     * Computes keyed RFC 7693 BLAKE2b MAC of `data` using `key` (`1..64` bytes).
+     *
+     * @param key    secret key bytes
+     * @param data   input bytes
+     * @param outLen digest length in bytes
+     * @param out    destination slice
+     * @return `true` on success
+     */
+    bool blake2bKeyed(u8[] key, u8[] data, bytes outLen, u8[] out) {
+        return Blake2b.keyed(key, data, outLen, out);
+    }
+
+    /**
+     * Derives output keying material via RFC 5869 HKDF-SHA256.
+     *
+     * @param salt   optional salt
+     * @param ikm    input keying material
+     * @param info   context/domain label
+     * @param outOkm destination slice
+     * @return `true` on success
+     */
+    bool hkdfSha256(u8[] salt, u8[] ikm, u8[] info, u8[] outOkm) {
+        return Hkdf.derive(salt, ikm, info, outOkm);
+    }
+
+    /**
+     * Derives a memory-hard key via RFC 9106 Argon2id.
+     *
+     * @param memoryKiB memory cost in KiB
+     * @param passes    iteration count
+     * @param lanes     parallelism lanes
+     * @param password  password bytes
+     * @param salt      salt bytes (`>= 8`)
+     * @param secret    optional secret key
+     * @param ad        optional associated data
+     * @param outTag    destination tag (`4..1024` bytes)
+     * @return `true` on success
+     */
+    bool argon2id(u32 memoryKiB, u32 passes, u32 lanes, u8[] password, u8[] salt, u8[] secret, u8[] ad, u8[] outTag) {
+        return Argon2id.derive(memoryKiB, passes, lanes, password, salt, secret, ad, outTag);
+    }
+
+    /**
+     * Encrypts and authenticates `plaintext` with RFC 8439 ChaCha20-Poly1305.
+     *
+     * @param key           32-byte key
+     * @param nonce         12-byte unique nonce
+     * @param aad           associated data
+     * @param plaintext     plaintext bytes
+     * @param outCiphertext destination ciphertext slice
+     * @param outTag        16-byte destination tag
+     * @return `true` on success
+     */
+    bool aeadEncrypt(u8[] key, u8[] nonce, u8[] aad, u8[] plaintext, u8[] outCiphertext, u8[] outTag) {
+        return ChaCha20Poly1305.encrypt(key, nonce, aad, plaintext, outCiphertext, outTag);
+    }
+
+    /**
+     * Verifies and decrypts `ciphertext` with RFC 8439 ChaCha20-Poly1305.
+     *
+     * @param key          32-byte key
+     * @param nonce        12-byte nonce
+     * @param aad          associated data
+     * @param ciphertext   ciphertext bytes
+     * @param tag          16-byte authentication tag
+     * @param outPlaintext destination plaintext slice
+     * @return `true` if authentic
+     */
+    bool aeadDecrypt(u8[] key, u8[] nonce, u8[] aad, u8[] ciphertext, u8[] tag, u8[] outPlaintext) {
+        return ChaCha20Poly1305.decrypt(key, nonce, aad, ciphertext, tag, outPlaintext);
+    }
+
+    /**
+     * Derives the 32-byte RFC 7748 X25519 public key from `secretKey`.
+     *
+     * @param secretKey    32-byte private key
+     * @param outPublicKey 32-byte destination public key
+     * @return `true` on success
+     */
+    bool x25519PublicKey(u8[] secretKey, u8[] outPublicKey) {
+        return X25519.publicFromSecret(secretKey, outPublicKey);
+    }
+
+    /**
+     * Computes the 32-byte RFC 7748 X25519 shared secret, rejecting all-zero points.
+     *
+     * @param mySecretKey   32-byte local secret key
+     * @param peerPublicKey 32-byte peer public key
+     * @param outShared     32-byte destination shared secret
+     * @return `true` on success
+     */
+    bool x25519SharedSecret(u8[] mySecretKey, u8[] peerPublicKey, u8[] outShared) {
+        return X25519.sharedSecret(mySecretKey, peerPublicKey, outShared);
+    }
+
+    /**
+     * Derives the 32-byte RFC 8032 Ed25519 public key from a 32-byte seed.
+     *
+     * @param seed         32-byte secret seed
+     * @param outPublicKey 32-byte destination public key
+     * @return `true` on success
+     */
+    bool ed25519PublicKey(u8[] seed, u8[] outPublicKey) {
+        return Ed25519.publicFromSeed(seed, outPublicKey);
+    }
+
+    /**
+     * Deterministically signs `message` with an Ed25519 32-byte seed.
+     *
+     * @param message      message bytes
+     * @param seed         32-byte secret seed
+     * @param outSignature 64-byte destination signature
+     * @return `true` on success
+     */
+    bool ed25519Sign(u8[] message, u8[] seed, u8[] outSignature) {
+        return Ed25519.sign(message, seed, outSignature);
+    }
+
+    /**
+     * Verifies a 64-byte RFC 8032 Ed25519 signature.
+     *
+     * @param signature 64-byte signature
+     * @param message   message bytes
+     * @param publicKey 32-byte signer public key
+     * @return `true` if valid and canonical
+     */
+    bool ed25519Verify(u8[] signature, u8[] message, u8[] publicKey) {
+        return Ed25519.verify(signature, message, publicKey);
+    }
+
+    /**
+     * Seals `plaintext` into a length-hiding `VexFrame`.
+     *
+     * @param mode        `VexFrame.PAD_FIXED` or `VexFrame.PAD_PADME`
+     * @param bucketBytes bucket size or minimum floor
+     * @param key         32-byte AEAD key
+     * @param aad         associated data
+     * @param plaintext   payload bytes
+     * @param outWire     destination wire buffer
+     * @return exact wire byte length written, or `0` on failure
+     */
+    bytes frameSeal(u32 mode, bytes bucketBytes, u8[] key, u8[] aad, u8[] plaintext, u8[] outWire) {
+        return VexFrame.seal(mode, bucketBytes, key, aad, plaintext, outWire);
+    }
+
+    /**
+     * Verifies, decrypts, and unpads a sealed `VexFrame`.
+     *
+     * @param key          32-byte AEAD key
+     * @param aad          associated data
+     * @param wire         sealed frame bytes
+     * @param outPlaintext destination payload buffer
+     * @return exact payload byte length (`>= 0`), or `-1` on failure
+     */
+    i64 frameOpen(u8[] key, u8[] aad, u8[] wire, u8[] outPlaintext) {
+        return VexFrame.open(key, aad, wire, outPlaintext);
+    }
+
+    /**
+     * Derives a multi-factor key via `EntropyHarvest.deriveFast`.
+     *
+     * @param jitterRounds timing jitter rounds
+     * @param domain       domain separation bytes
+     * @param seasoning    caller seasoning bytes
+     * @param outKey       destination key buffer (`16..64` bytes)
+     * @return `true` on success
+     */
+    bool harvestKeyFast(u32 jitterRounds, u8[] domain, u8[] seasoning, u8[] outKey) {
+        return EntropyHarvest.deriveFast(jitterRounds, domain, seasoning, outKey);
+    }
+}
