@@ -1,0 +1,517 @@
+/*
+ * Copyright (c) 2026 vexgraph
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ */
+
+#package vex.security.vault
+
+#import vex.security.aead.ChaCha20Poly1305
+#import vex.security.hash.Sha256
+#import vex.security.kdf.Hkdf
+#import vex.security.random.SecureRandom
+
+/**
+ * Pure-Vex physical/device multi-keyslot vault header (`VexKeyslotTable`).
+ *
+ * Wraps one random 32-byte master key across `1..8` independent physical or
+ * device keyslots (`KIND_DEVICE_ENCLAVE`, `KIND_HARDWARE_TOKEN`,
+ * `KIND_BURN_RECOVERY`) using HKDF-SHA256 + ChaCha20-Poly1305. Enforces the
+ * invariant `activeCount >= 1`: revoking the last active slot is always refused.
+ *
+ * How it works: stores flat per-slot salt, nonce, wrapped-master, and tag
+ * arrays in `struct {}`, binds `(slotId, kind)` as 5-byte AEAD AAD, derives
+ * per-slot KEKs with HKDF label `"darkvault.keyslot.wrap.v1"`, and provides
+ * portable `VK` little-endian binary `encode` / `decode` wire-compatible with
+ * C23 `darkvault/custom/vex_keyslot.c`.
+ *
+ * Memory, Ownership & `#hotcode`: owns fixed-size slot arrays allocated in the
+ * active arena on construction; wipes revoked slot bytes and temporary KEKs
+ * before returning (not `#hotcode`-safe).
+ *
+ * Scope and Limitations:
+ * - EXTERNAL VALIDATION REQUIRED (`EXTERNAL_AUDIT_REQUIRED == true`): pending
+ *   independent external security audit.
+ * - Maximum `MAX_SLOTS = 8` concurrent active slots.
+ *
+ * Example:
+ * ```vex
+ * VexKeyslotTable table = VexKeyslotTable();
+ * array<u8> master = Array(32);
+ * u32 s1 = table.init(master.view(), VexKeyslotTable.KIND_DEVICE_ENCLAVE, devKey);
+ * ```
+ *
+ * @see vex.security.vault.VexFrame
+ * @see vex.security.kdf.Hkdf
+ * @see vex.security.DarkVaultCrypto
+ */
+class VexKeyslotTable {
+    /**
+     * Explicit audit gate flag: true until independently audited externally.
+     */
+    #final bool EXTERNAL_AUDIT_REQUIRED = true;
+
+    #final u32 MAX_SLOTS = 8;
+    #final bytes KEY_SIZE = 32;
+    #final bytes SALT_SIZE = 16;
+    #final bytes NONCE_SIZE = 12;
+    #final bytes TAG_SIZE = 16;
+    #final u8 MAGIC_0 = 0x56;
+    #final u8 MAGIC_1 = 0x4b;
+    #final u8 VERSION_1 = 1;
+    #final bytes ENCODED_HDR = 12;
+    #final bytes ENCODED_SLOT = 82;
+    #final bytes ENCODED_MAX = 668;
+    #final u8 KIND_DEVICE_ENCLAVE = 1;
+    #final u8 KIND_HARDWARE_TOKEN = 2;
+    #final u8 KIND_BURN_RECOVERY = 3;
+
+    struct {
+        u32 activeCount,
+        u32 nextSlotId,
+        array<u32> slotIds,
+        array<u8> slotKinds,
+        array<u8> slotActive,
+        array<u8> salts,
+        array<u8> nonces,
+        array<u8> wrapped,
+        array<u8> tags
+    }
+
+    /**
+     * Constructs an empty, uninitialized `VexKeyslotTable`.
+     */
+    construct() {
+        self.activeCount = 0;
+        self.nextSlotId = 0;
+        self.slotIds = Array(MAX_SLOTS);
+        self.slotKinds = Array(MAX_SLOTS);
+        self.slotActive = Array(MAX_SLOTS);
+        self.salts = Array(MAX_SLOTS * SALT_SIZE);
+        self.nonces = Array(MAX_SLOTS * NONCE_SIZE);
+        self.wrapped = Array(MAX_SLOTS * KEY_SIZE);
+        self.tags = Array(MAX_SLOTS * TAG_SIZE);
+    }
+
+    /**
+     * Encodes a 32-bit unsigned integer into 4 little-endian bytes.
+     *
+     * @param out destination slice
+     * @param off byte offset
+     * @param v   value to encode
+     */
+    private fn putLe32(u8[] out, bytes off, u32 v) {
+        if (off + 4 > out.len) return;
+        out[off] = (u8) (v & 255);
+        out[off + 1] = (u8) ((v >> 8) & 255);
+        out[off + 2] = (u8) ((v >> 16) & 255);
+        out[off + 3] = (u8) ((v >> 24) & 255);
+    }
+
+    /**
+     * Decodes 4 little-endian bytes into a 32-bit unsigned integer.
+     *
+     * @param src source slice
+     * @param off byte offset
+     * @return decoded `u32`
+     */
+    private u32 getLe32(u8[] src, bytes off) {
+        if (off + 4 > src.len) return 0;
+        return ((u32) src[off])
+            | (((u32) src[off + 1]) << 8)
+            | (((u32) src[off + 2]) << 16)
+            | (((u32) src[off + 3]) << 24);
+    }
+
+    /**
+     * Validates that `kind` is one of the allowed physical/device keyslot kinds.
+     *
+     * @param kind candidate kind byte
+     * @return `true` when valid
+     */
+    private bool isValidKind(u8 kind) {
+        return kind == KIND_DEVICE_ENCLAVE || kind == KIND_HARDWARE_TOKEN || kind == KIND_BURN_RECOVERY;
+    }
+
+    /**
+     * Builds the 5-byte AAD binding `slotId` and `kind` to a wrapped slot.
+     *
+     * @param slotId slot identifier
+     * @param kind   slot kind
+     * @param outAad 5-byte destination slice
+     */
+    private fn buildSlotAad(u32 slotId, u8 kind, u8[] outAad) {
+        if (outAad.len < 5) return;
+        putLe32(outAad, 0, slotId);
+        outAad[4] = kind;
+    }
+
+    /**
+     * Derives the per-slot 32-byte AEAD wrapping key via HKDF-SHA256.
+     *
+     * @param wrappingKey 32-byte device/hardware key
+     * @param salt        16-byte per-slot salt
+     * @param outKek      32-byte derived key-encryption key
+     */
+    private fn wrapSlotKey(u8[] wrappingKey, u8[] salt, u8[] outKek) {
+        if (wrappingKey.len < KEY_SIZE) return;
+        array<u8> info = Array(25);
+        info[0] = 100; info[1] = 97; info[2] = 114; info[3] = 107;
+        info[4] = 118; info[5] = 97; info[6] = 117; info[7] = 108;
+        info[8] = 116; info[9] = 46; info[10] = 107; info[11] = 101;
+        info[12] = 121; info[13] = 115; info[14] = 108; info[15] = 111;
+        info[16] = 116; info[17] = 46; info[18] = 119; info[19] = 114;
+        info[20] = 97; info[21] = 112; info[22] = 46; info[23] = 118;
+        info[24] = 49;
+        (fn) Hkdf.derive(salt, wrappingKey[0, KEY_SIZE], info.view(), outKek);
+    }
+
+    /**
+     * Zeroes all slot state in this table.
+     *
+     * @param self keyslot table
+     */
+    private fn clearAll(self) {
+        self.activeCount = 0;
+        self.nextSlotId = 0;
+        for (bytes i : [0, MAX_SLOTS]) {
+            self.slotIds[i] = 0;
+            self.slotKinds[i] = 0;
+            self.slotActive[i] = 0;
+        }
+        Sha256.scrub(self.salts.view());
+        Sha256.scrub(self.nonces.view());
+        Sha256.scrub(self.wrapped.view());
+        Sha256.scrub(self.tags.view());
+    }
+
+    /**
+     * Scrubs a single slot index `idx` to zero.
+     *
+     * @param self keyslot table
+     * @param idx  slot array index (`0..7`)
+     */
+    private fn scrubSlot(self, bytes idx) {
+        if (idx >= MAX_SLOTS) return;
+        self.slotIds[idx] = 0;
+        self.slotKinds[idx] = 0;
+        self.slotActive[idx] = 0;
+        u8[] sView = self.salts.view();
+        u8[] nView = self.nonces.view();
+        u8[] wView = self.wrapped.view();
+        u8[] tView = self.tags.view();
+        bytes sOff = idx * SALT_SIZE;
+        bytes nOff = idx * NONCE_SIZE;
+        bytes wOff = idx * KEY_SIZE;
+        bytes tOff = idx * TAG_SIZE;
+        if (sOff + SALT_SIZE <= sView.len) Sha256.scrub(sView[sOff, sOff + SALT_SIZE]);
+        if (nOff + NONCE_SIZE <= nView.len) Sha256.scrub(nView[nOff, nOff + NONCE_SIZE]);
+        if (wOff + KEY_SIZE <= wView.len) Sha256.scrub(wView[wOff, wOff + KEY_SIZE]);
+        if (tOff + TAG_SIZE <= tView.len) Sha256.scrub(tView[tOff, tOff + TAG_SIZE]);
+    }
+
+    /**
+     * Initializes the vault with a fresh OS-random 32-byte master key and slot 1.
+     *
+     * @param self             keyslot table
+     * @param outMasterKey     32-byte destination receiving generated master key
+     * @param firstKind        backing kind for slot 1
+     * @param firstWrappingKey 32-byte initial device/hardware wrapping key
+     * @return assigned slot ID (`>= 1`) on success, or `0` on failure
+     */
+    u32 init(self, u8[] outMasterKey, u8 firstKind, u8[] firstWrappingKey) {
+        if (outMasterKey.len < KEY_SIZE || firstWrappingKey.len < KEY_SIZE) return 0;
+        if (!VexKeyslotTable.isValidKind(firstKind)) return 0;
+        self.clearAll();
+        self.nextSlotId = 1;
+        if (!SecureRandom.fillBytes(outMasterKey[0, KEY_SIZE])) return 0;
+        u32 slotId = self.enroll(outMasterKey, firstKind, firstWrappingKey);
+        if (slotId == 0) {
+            Sha256.scrub(outMasterKey[0, KEY_SIZE]);
+            return 0;
+        }
+        return slotId;
+    }
+
+    /**
+     * Enrolls an additional physical or device keyslot wrapping `masterKey`.
+     *
+     * @param self        keyslot table
+     * @param masterKey   32-byte unlocked master key
+     * @param kind        backing kind for the new slot
+     * @param wrappingKey 32-byte key from the new device/hardware authenticator
+     * @return assigned monotonic slot ID (`>= 1`), or `0` if full or invalid
+     */
+    u32 enroll(self, u8[] masterKey, u8 kind, u8[] wrappingKey) {
+        if (masterKey.len < KEY_SIZE || wrappingKey.len < KEY_SIZE) return 0;
+        if (!VexKeyslotTable.isValidKind(kind)) return 0;
+        bytes freeIdx = MAX_SLOTS;
+        for (bytes i : [0, MAX_SLOTS]) {
+            if (self.slotActive[i] == 0) {
+                freeIdx = i;
+                break;
+            }
+        }
+        if (freeIdx >= MAX_SLOTS) return 0;
+        bytes saltOff = freeIdx * SALT_SIZE;
+        bytes nonceOff = freeIdx * NONCE_SIZE;
+        bytes wrapOff = freeIdx * KEY_SIZE;
+        bytes tagOff = freeIdx * TAG_SIZE;
+        u8[] sView = self.salts.view();
+        u8[] nView = self.nonces.view();
+        u8[] wView = self.wrapped.view();
+        u8[] tView = self.tags.view();
+        if (saltOff + SALT_SIZE > sView.len || nonceOff + NONCE_SIZE > nView.len || wrapOff + KEY_SIZE > wView.len || tagOff + TAG_SIZE > tView.len) return 0;
+        bool gotSalt = SecureRandom.fillBytes(sView[saltOff, saltOff + SALT_SIZE]);
+        bool gotNonce = SecureRandom.fillBytes(nView[nonceOff, nonceOff + NONCE_SIZE]);
+        if (!gotSalt || !gotNonce) {
+            self.scrubSlot(freeIdx);
+            return 0;
+        }
+        u32 assignedId = self.nextSlotId;
+        if (assignedId == 0) assignedId = 1;
+        array<u8> kek = Array(KEY_SIZE);
+        array<u8> aad = Array(5);
+        VexKeyslotTable.wrapSlotKey(wrappingKey, sView[saltOff, saltOff + SALT_SIZE], kek.view());
+        VexKeyslotTable.buildSlotAad(assignedId, kind, aad.view());
+        bool ok = ChaCha20Poly1305.encrypt(
+            kek.view(),
+            nView[nonceOff, nonceOff + NONCE_SIZE],
+            aad.view(),
+            masterKey[0, KEY_SIZE],
+            wView[wrapOff, wrapOff + KEY_SIZE],
+            tView[tagOff, tagOff + TAG_SIZE]
+        );
+        Sha256.scrub(kek.view());
+        if (!ok) {
+            self.scrubSlot(freeIdx);
+            return 0;
+        }
+        self.slotIds[freeIdx] = assignedId;
+        self.slotKinds[freeIdx] = kind;
+        self.slotActive[freeIdx] = 1;
+        self.activeCount = self.activeCount + 1;
+        self.nextSlotId = assignedId + 1;
+        return assignedId;
+    }
+
+    /**
+     * Unwraps the 32-byte master key using an enrolled slot's wrapping key.
+     *
+     * @param self         keyslot table
+     * @param slotId       target slot identifier
+     * @param wrappingKey  32-byte key from physical/device authenticator
+     * @param outMasterKey 32-byte destination receiving unwrapped master key
+     * @return `true` if active and tag verifies, `false` otherwise
+     */
+    bool unlock(self, u32 slotId, u8[] wrappingKey, u8[] outMasterKey) {
+        if (slotId == 0 || wrappingKey.len < KEY_SIZE || outMasterKey.len < KEY_SIZE) return false;
+        bytes foundIdx = MAX_SLOTS;
+        for (bytes i : [0, MAX_SLOTS]) {
+            if (self.slotActive[i] == 1 && self.slotIds[i] == slotId) {
+                foundIdx = i;
+                break;
+            }
+        }
+        if (foundIdx >= MAX_SLOTS) {
+            Sha256.scrub(outMasterKey[0, KEY_SIZE]);
+            return false;
+        }
+        bytes saltOff = foundIdx * SALT_SIZE;
+        bytes nonceOff = foundIdx * NONCE_SIZE;
+        bytes wrapOff = foundIdx * KEY_SIZE;
+        bytes tagOff = foundIdx * TAG_SIZE;
+        u8[] sView = self.salts.view();
+        u8[] nView = self.nonces.view();
+        u8[] wView = self.wrapped.view();
+        u8[] tView = self.tags.view();
+        if (saltOff + SALT_SIZE > sView.len || nonceOff + NONCE_SIZE > nView.len || wrapOff + KEY_SIZE > wView.len || tagOff + TAG_SIZE > tView.len) return false;
+        array<u8> kek = Array(KEY_SIZE);
+        array<u8> aad = Array(5);
+        VexKeyslotTable.wrapSlotKey(wrappingKey, sView[saltOff, saltOff + SALT_SIZE], kek.view());
+        VexKeyslotTable.buildSlotAad(self.slotIds[foundIdx], self.slotKinds[foundIdx], aad.view());
+        bool ok = ChaCha20Poly1305.decrypt(
+            kek.view(),
+            nView[nonceOff, nonceOff + NONCE_SIZE],
+            aad.view(),
+            wView[wrapOff, wrapOff + KEY_SIZE],
+            tView[tagOff, tagOff + TAG_SIZE],
+            outMasterKey[0, KEY_SIZE]
+        );
+        Sha256.scrub(kek.view());
+        return ok;
+    }
+
+    /**
+     * Revokes and scrubs a slot. Always refuses when `activeCount <= 1`.
+     *
+     * @param self   keyslot table
+     * @param slotId slot identifier to revoke
+     * @return `true` if revoked, `false` if not found or last remaining slot
+     */
+    bool revoke(self, u32 slotId) {
+        if (slotId == 0 || self.activeCount <= 1) return false;
+        for (bytes i : [0, MAX_SLOTS]) {
+            if (self.slotActive[i] == 1 && self.slotIds[i] == slotId) {
+                self.scrubSlot(i);
+                self.activeCount = self.activeCount - 1;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Derives a domain-separated 32-byte subsystem key from `masterKey` via HKDF.
+     *
+     * @param masterKey   32-byte unlocked master key
+     * @param domainLabel non-empty ASCII domain label bytes
+     * @param outSubkey   32-byte destination receiving derived subkey
+     * @return `true` on success, `false` on empty label or invalid slice sizes
+     */
+    bool deriveKey(u8[] masterKey, u8[] domainLabel, u8[] outSubkey) {
+        if (masterKey.len < KEY_SIZE || domainLabel.len == 0 || outSubkey.len < KEY_SIZE) return false;
+        array<u8> salt = Array(19);
+        salt[0] = 100; salt[1] = 97; salt[2] = 114; salt[3] = 107;
+        salt[4] = 118; salt[5] = 97; salt[6] = 117; salt[7] = 108;
+        salt[8] = 116; salt[9] = 46; salt[10] = 100; salt[11] = 111;
+        salt[12] = 109; salt[13] = 97; salt[14] = 105; salt[15] = 110;
+        salt[16] = 46; salt[17] = 118; salt[18] = 49;
+        return Hkdf.derive(salt.view(), masterKey[0, KEY_SIZE], domainLabel, outSubkey[0, KEY_SIZE]);
+    }
+
+    /**
+     * Serializes this keyslot table into a portable little-endian binary header.
+     *
+     * @param self     keyslot table
+     * @param outBytes destination buffer (at least `ENCODED_HDR + active * ENCODED_SLOT`)
+     * @return exact byte count written, or `0` on invalid state or small buffer
+     */
+    bytes encode(self, u8[] outBytes) {
+        u32 active = self.activeCount;
+        if (active == 0 || active > MAX_SLOTS) return 0;
+        bytes needed = ENCODED_HDR + ((bytes) active) * ENCODED_SLOT;
+        if (outBytes.len < needed || outBytes.len < ENCODED_HDR) return 0;
+        outBytes[0] = MAGIC_0;
+        outBytes[1] = MAGIC_1;
+        outBytes[2] = VERSION_1;
+        outBytes[3] = (u8) (active & 255);
+        VexKeyslotTable.putLe32(outBytes, 4, self.nextSlotId);
+        VexKeyslotTable.putLe32(outBytes, 8, 0);
+        bytes pos = ENCODED_HDR;
+        u32 emitted = 0;
+        for (bytes i : [0, MAX_SLOTS]) {
+            if (self.slotActive[i] == 0) continue;
+            if (pos + ENCODED_SLOT > outBytes.len) return 0;
+            VexKeyslotTable.putLe32(outBytes, pos, self.slotIds[i]);
+            outBytes[pos + 4] = self.slotKinds[i];
+            outBytes[pos + 5] = 1;
+            bytes sOff = i * SALT_SIZE;
+            bytes nOff = i * NONCE_SIZE;
+            bytes wOff = i * KEY_SIZE;
+            bytes tOff = i * TAG_SIZE;
+            for (bytes j : [0, SALT_SIZE]) {
+                if (pos + 6 + j < outBytes.len && sOff + j < self.salts.len) outBytes[pos + 6 + j] = self.salts[sOff + j];
+            }
+            for (bytes j : [0, NONCE_SIZE]) {
+                if (pos + 22 + j < outBytes.len && nOff + j < self.nonces.len) outBytes[pos + 22 + j] = self.nonces[nOff + j];
+            }
+            for (bytes j : [0, KEY_SIZE]) {
+                if (pos + 34 + j < outBytes.len && wOff + j < self.wrapped.len) outBytes[pos + 34 + j] = self.wrapped[wOff + j];
+            }
+            for (bytes j : [0, TAG_SIZE]) {
+                if (pos + 66 + j < outBytes.len && tOff + j < self.tags.len) outBytes[pos + 66 + j] = self.tags[tOff + j];
+            }
+            pos = pos + ENCODED_SLOT;
+            emitted = emitted + 1;
+        }
+        if (emitted != active) return 0;
+        return pos;
+    }
+
+    /**
+     * Deserializes a portable little-endian binary header into this table.
+     *
+     * @param self keyslot table
+     * @param data encoded header bytes
+     * @return `true` on valid header with `activeCount >= 1`, `false` otherwise
+     */
+    bool decode(self, u8[] data) {
+        if (data.len < ENCODED_HDR) return false;
+        if (data[0] != MAGIC_0 || data[1] != MAGIC_1 || data[2] != VERSION_1) return false;
+        u32 active = (u32) data[3];
+        if (active == 0 || active > MAX_SLOTS) return false;
+        bytes expected = ENCODED_HDR + ((bytes) active) * ENCODED_SLOT;
+        if (data.len != expected) return false;
+        self.clearAll();
+        self.nextSlotId = VexKeyslotTable.getLe32(data, 4);
+        self.activeCount = active;
+        bytes pos = ENCODED_HDR;
+        for (bytes i : [0, (bytes) active]) {
+            if (pos + ENCODED_SLOT > data.len) {
+                self.clearAll();
+                return false;
+            }
+            u32 slotId = VexKeyslotTable.getLe32(data, pos);
+            u8 kind = data[pos + 4];
+            u8 flag = data[pos + 5];
+            if (slotId == 0 || !VexKeyslotTable.isValidKind(kind) || flag != 1) {
+                self.clearAll();
+                return false;
+            }
+            self.slotIds[i] = slotId;
+            self.slotKinds[i] = kind;
+            self.slotActive[i] = 1;
+            bytes sOff = i * SALT_SIZE;
+            bytes nOff = i * NONCE_SIZE;
+            bytes wOff = i * KEY_SIZE;
+            bytes tOff = i * TAG_SIZE;
+            for (bytes j : [0, SALT_SIZE]) {
+                if (pos + 6 + j < data.len && sOff + j < self.salts.len) self.salts[sOff + j] = data[pos + 6 + j];
+            }
+            for (bytes j : [0, NONCE_SIZE]) {
+                if (pos + 22 + j < data.len && nOff + j < self.nonces.len) self.nonces[nOff + j] = data[pos + 22 + j];
+            }
+            for (bytes j : [0, KEY_SIZE]) {
+                if (pos + 34 + j < data.len && wOff + j < self.wrapped.len) self.wrapped[wOff + j] = data[pos + 34 + j];
+            }
+            for (bytes j : [0, TAG_SIZE]) {
+                if (pos + 66 + j < data.len && tOff + j < self.tags.len) self.tags[tOff + j] = data[pos + 66 + j];
+            }
+            pos = pos + ENCODED_SLOT;
+        }
+        return true;
+    }
+
+    /**
+     * Returns the count of currently active keyslots.
+     *
+     * @param self keyslot table
+     * @return active keyslot count (`0..8`)
+     */
+    u32 getActiveCount(self) {
+        return self.activeCount;
+    }
+
+    /**
+     * Returns the next monotonic slot identifier to be assigned.
+     *
+     * @param self keyslot table
+     * @return next slot ID
+     */
+    u32 getNextSlotId(self) {
+        return self.nextSlotId;
+    }
+}
